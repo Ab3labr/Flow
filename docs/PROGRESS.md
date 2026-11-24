@@ -419,11 +419,12 @@ not started / in progress / done / blocked
       `webcam`; desktop apps under `NonPackaged` (exe path `#`-escaped) and
       packaged apps by family name; QWORD FILETIME start/stop values only.
       No audio/video API, no admin rights, no network.
-- [x] Silent first snapshot; `detect_starts(prev, curr)` fires only on a
-      new/changed `LastUsedTimeStart` with `start > stop`. Unit tests cover new
-      start, changed start, unchanged, stop, stale baseline, two apps, separate
-      mic/camera tracking, friendly names, silent baseline, cooldown and
-      combining.
+- [x] Silent first snapshot; `detect_starts(prev, curr)` fires on a new or
+      newer `LastUsedTimeStart` regardless of `LastUsedTimeStop`, so short uses
+      that end before the next poll are still reported. Unit tests cover new
+      start, changed start, unchanged, stop, stale baseline, zero start,
+      end-before-poll start, two apps, separate mic/camera tracking, friendly
+      names, silent baseline, cooldown and combining.
 - [x] 30 s cooldown per friendly app/device kind; mic + camera starts within
       1 s are buffered one poll and emitted as one `privacy-state` event
       `{ kinds: ["microphone" | "camera"], app }`.
@@ -440,9 +441,19 @@ not started / in progress / done / blocked
 - [x] Docs updated: `docs/DECISIONS.md` (route + no-new-crate justification),
       `docs/PRIVACY.md` (timestamp-only, local-only, nothing leaves the PC),
       `docs/FEATURES.md` and this file.
-- [x] Verification: `cargo test` ✓ 129 passed, `cargo check` ✓ (pre-existing
+- [x] Verification: `cargo test` ✓ 143 passed, `cargo check` ✓ (pre-existing
       `notes.rs` warnings only), `pnpm exec tsc --noEmit` ✓ 0 errors,
-      `pnpm test` ✓ 42 passed, `pnpm build` ✓.
+      `pnpm test` ✓ 53 passed, `pnpm build` ✓.
+- [ ] Known OS limitation (recorded 2026-11-24): on newer Windows 11 builds
+      (25H2 26200 / 26H2 26300), reports say ConsentStore timestamps stop
+      updating and live usage moves to the restricted
+      `CapabilityAccessManager.db`. Float's registry-only detector cannot fire
+      on those builds. Reading that database or audio-session APIs would be a
+      redesign/new feature and is out of scope; the documented fallback is
+      that notifications appear only where Windows still writes HKCU usage
+      records. This PC is 26H2 26300, but no mic/camera use was triggered
+      during diagnosis (privacy guarantee), so the OS behaviour was verified
+      from external reports and current registry shape, not reproduced live.
 
 ## How to run
 

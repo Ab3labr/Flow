@@ -63,10 +63,11 @@ timers. Timer state comes from `useTimer()` (see TimerView).
 - Reads only Windows' own HKCU CapabilityAccessManager usage timestamps
   (`LastUsedTimeStart` / `LastUsedTimeStop`) once a second. No audio or video
   device is ever opened and no data leaves the PC.
-- The startup snapshot is a silent baseline. A later start fires only when
-  `LastUsedTimeStart` is new/changed and `start > stop` (`stop = 0` still in
-  use); stopping alone never fires. The same app and device kind has a 30 s
-  cooldown, and mic + camera starts within 1 s become one event.
+- The startup snapshot is a silent baseline. A later start fires when
+  `LastUsedTimeStart` is new or newer than the previous snapshot, even if the
+  use already ended before the next 1 s poll; a zero start or a stop-only
+  change never fires. The same app and device kind has a 30 s cooldown, and
+  mic + camera starts within 1 s become one event.
 - Each start shows a 4 s transient compact-bar activity (priority 97, above
   charging; hover `"none"`). Leading: orange (`#ff9f0a`) mic, green
   (`#30d158`) camera, or both for a combined start. Label: `"Microphone"`,

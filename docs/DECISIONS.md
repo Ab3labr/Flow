@@ -62,9 +62,11 @@ Mic/camera indicator
   read-only `RegOpenKeyExW` / `RegEnumKeyExW` / `RegQueryValueExW`. Adding
   `winreg` would duplicate an already-present dependency for the same Win32
   API. Justification recorded below under Dependency justifications.
-- Startup is a silent baseline; later polls fire only on a new/changed
-  `LastUsedTimeStart` with `start > stop`. Keep a 30 s per-app/per-kind
-  cooldown and join mic+camera starts within 1 s into one event.
+- Startup is a silent baseline; later polls fire on a new or newer
+  `LastUsedTimeStart` regardless of `LastUsedTimeStop`, so a use that starts
+  and ends between two 1 s polls is still reported. A zero start and a
+  stop-only change stay silent. Keep a 30 s per-app/per-kind cooldown and join
+  mic+camera starts within 1 s into one event.
 - `compactPrivacy` defaults on, follows the `compactBar` master toggle, and is
   suppressed while the full panel is open.
 

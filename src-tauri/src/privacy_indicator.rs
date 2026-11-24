@@ -78,21 +78,23 @@ pub struct PrivacyEvent {
 /**
  * Pure start detector.
  *
- * A start fires only when this subkey's `LastUsedTimeStart` is new or changed
- * and `start > stop` (`stop == 0` means Windows still considers it in use). A
- * stop or an unchanged stale value never fires. The startup snapshot is kept
- * silent by `PrivacyTracker`, which owns the baseline.
+ * A start fires when this subkey's `LastUsedTimeStart` is new or newer than
+ * the previous snapshot. The current `LastUsedTimeStop` is deliberately not
+ * consulted: a use that starts and ends between two polls still changed the
+ * start timestamp and must be reported. A zero start (blocked/never used), a
+ * stop-only change and an unchanged stale value never fire. The startup
+ * snapshot is kept silent by `PrivacyTracker`, which owns the baseline.
  */
 pub fn detect_starts(prev: &Snapshot, curr: &Snapshot) -> Vec<Start> {
   let mut starts: Vec<Start> = curr
     .iter()
     .filter_map(|(key, times)| {
-      if times.start <= times.stop {
+      if times.start == 0 {
         return None;
       }
       let changed = match prev.get(key) {
         None => true,
-        Some(before) => before.start != times.start,
+        Some(before) => times.start > before.start,
       };
       changed.then(|| Start {
         kind: key.kind,
@@ -564,6 +566,25 @@ mod tests {
     let curr = snapshot(vec![(DeviceKind::Microphone, "APP", 100, 200)]);
 
     assert!(detect_starts(&prev, &curr).is_empty());
+  }
+
+  #[test]
+  fn blocked_zero_start_does_not_fire() {
+    let prev = Snapshot::new();
+    let curr = snapshot(vec![(DeviceKind::Microphone, "BLOCKED", 0, 0)]);
+
+    assert!(detect_starts(&prev, &curr).is_empty());
+  }
+
+  #[test]
+  fn a_start_that_ends_before_the_next_poll_fires() {
+    let prev = snapshot(vec![(DeviceKind::Microphone, "APP", 100, 200)]);
+    let curr = snapshot(vec![(DeviceKind::Microphone, "APP", 300, 400)]);
+
+    assert_eq!(
+      starts(detect_starts(&prev, &curr)),
+      vec![(DeviceKind::Microphone, "APP".into())]
+    );
   }
 
   #[test]
