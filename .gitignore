@@ -23,3 +23,6 @@ logs/
 src-tauri/target/
 src-tauri/gen/
 *.local
+
+# Local git worktrees used by agent-driven implementation runs.
+/.worktrees/
