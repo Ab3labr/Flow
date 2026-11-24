@@ -2,6 +2,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::Manager;
 
+pub mod calendar;
 mod hotkeys;
 mod music;
 mod power;
@@ -196,6 +197,7 @@ pub fn run() {
 }
 
 mod settings {
+  use crate::calendar::model::CalendarAccountMeta;
   use serde::{Deserialize, Serialize};
   use std::fs;
   use std::sync::{LazyLock, RwLock};
@@ -401,18 +403,6 @@ mod settings {
       notch.launch_at_startup,
       notch.hotkeys_enabled
     );
-  }
-
-  #[derive(Debug, Serialize, Deserialize, Clone)]
-  #[serde(rename_all = "camelCase")]
-  pub struct CalendarAccountMeta {
-    pub id: String,
-    pub provider: String,
-    pub name: String,
-    pub email: String,
-    pub color: String,
-    pub visible: bool,
-    pub status: String,
   }
 
   const DEFAULT_SETTINGS: &str = r#"{

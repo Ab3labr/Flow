@@ -167,6 +167,17 @@ not started / in progress / done / blocked
 - [ ] 5-min reminder → toast + compact bar Join
 - [ ] All design states: none/events/empty/error+reconnect
 
+#### Phase 6A — calendar core (Rust/command layer, no UI wiring)
+- [x] Canonical provider-independent model and persisted metadata/runtime
+      split (`CalendarAccountMeta` with `calendar_names`, `StoredCalendarEvent`,
+      `CalendarEventView`, `CalendarSnapshot.storage_errors`)
+- [ ] `local.json` + `cache.json` store with atomic writes and file-scoped
+      corruption recovery
+- [ ] Local event create/edit/delete, deterministic sorting, next-event
+      selection, restart reload
+- [ ] Reminder evaluation tests
+- [ ] Tauri calendar commands + Phase 6A acceptance pass
+
 ### Phase 7 — Capture
 - [ ] Snip via `ms-screenclip:` URI
 - [ ] Record via windows-capture (ffmpeg fallback) → MP4 in
@@ -1168,3 +1179,4 @@ Half-done / follow-ups:
 - Startup: `ui_ready` handshake after all listeners register (pre-ready triggers queued, one per kind), `set_ui_mode` now sends `logicalOpen` via `uiModeArgs`, first post-ready plan force-sent past planKey dedupe, 400 ms open watchdog forcing visible geometry plus one re-emit, and `FLOAT_DEBUG` instrumentation on Rust trigger/plan paths and webview listener/morph/rAF timings.
 - Phase 4A: pure wall-clock timer state machine (idle/running/paused/done), `timer_*` commands + `timer-state`/`timer-done` events, 250 ms tick thread, toast + MessageBeep alert, settings persistence (`timerDurationMs`/`timerLastCustomMs`/`timerSound`), tray tooltip unaffected; 10 fake-clock tests.
 - Phase 4B: real/mock `timerService`, `useTimer()` local 250 ms countdown, new single-focus TimerView (190 px), Space toggle, compact activities derived from the Rust snapshot, idle adjust persistence + `lastCustomMs` in the payload.
+- Phase 6A (Task 1): canonical calendar model in `src-tauri/src/calendar/model.rs`, `AppSettings.calendar_accounts` now uses `CalendarAccountMeta` (legacy `status` ignored), `CalendarSnapshot.storage_errors` + `chrono::NaiveDate` all-day dates, matching TypeScript DTOs, metadata/runtime split and `local.json`/`cache.json` recovery contract documented.
