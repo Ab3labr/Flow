@@ -140,6 +140,9 @@ Backend
   event dates need `chrono::NaiveDate` with stable `YYYY-MM-DD` serde support;
   the crate was already present in `Cargo.lock` transitively, so this enables
   the `serde` feature rather than adding a new date library.
+- chrono-tz 0.10: floating/named-timezone instants require the IANA timezone
+  database; the caller supplies the timezone id and no OS timezone dependency
+  is added.
 
 Frontend
 - @fontsource-variable/inter: bundle Inter locally (no remote font import,
