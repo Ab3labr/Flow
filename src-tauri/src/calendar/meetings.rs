@@ -50,7 +50,10 @@ pub fn detect_meeting_provider(url: &str) -> Option<MeetingProvider> {
     Some(MeetingProvider::GoogleMeet)
   } else if host == "zoom.us" || host.ends_with(".zoom.us") || host == "zoom.com" {
     Some(MeetingProvider::Zoom)
-  } else if host.ends_with("teams.microsoft.com") || host == "microsoftteams.com" {
+  } else if host == "teams.microsoft.com"
+    || host.ends_with(".teams.microsoft.com")
+    || host == "microsoftteams.com"
+  {
     Some(MeetingProvider::Teams)
   } else if host == "webex.com" || host.ends_with(".webex.com") {
     Some(MeetingProvider::Webex)
@@ -156,5 +159,24 @@ mod tests {
     );
     let meeting = extract_meeting_url(None, None, Some("see https://meet.google.com/good now")).unwrap();
     assert_eq!(meeting.url, "https://meet.google.com/good");
+  }
+
+  #[test]
+  fn lookalike_teams_host_is_not_detected() {
+    let lookalike = "https://evilteams.microsoft.com/l/meetup-join/fake";
+    assert_eq!(detect_meeting_provider(lookalike), None);
+    assert_eq!(
+      extract_meeting_url(Some(lookalike), None, None),
+      None
+    );
+    // A real subdomain is still recognized.
+    assert_eq!(
+      detect_meeting_provider("https://teams.microsoft.com.evil.example/join"),
+      None
+    );
+    assert_eq!(
+      detect_meeting_provider("https://teams.microsoft.com/l/meetup-join/real"),
+      Some(MeetingProvider::Teams)
+    );
   }
 }

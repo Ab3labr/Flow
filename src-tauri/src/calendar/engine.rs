@@ -3,6 +3,7 @@ use crate::calendar::model::{
   CalendarSnapshot, EventMoment, EventStatus, EventTiming, OriginalDateTimeKind, RecurrenceView,
   StoredCalendarEvent, SyncStatus, Transparency,
 };
+use crate::calendar::reminders::normalize_floating_start_ms;
 use crate::calendar::store::CalendarCache;
 use chrono::{DateTime, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
@@ -14,36 +15,6 @@ fn timezone(tz_id: &str) -> Tz {
   Tz::from_str(tz_id).unwrap_or(Tz::UTC)
 }
 
-fn digits(raw: &str, start: usize, len: usize) -> Option<u32> {
-  raw.get(start..start + len)?.parse::<u32>().ok()
-}
-
-/// Parses RFC 5545 `YYYYMMDDTHHMMSS[Z]` (and date-only values) without relying
-/// on chrono's formatting features.
-fn parse_local_raw(raw: &str) -> Option<NaiveDateTime> {
-  let value = raw.trim();
-  let (date, time) = if let Some(rest) = value.strip_suffix('Z') {
-    (rest, None)
-  } else if value.len() >= 15 && value.as_bytes().get(8) == Some(&b'T') {
-    (&value[..8], Some(&value[9..15]))
-  } else {
-    (value, None)
-  };
-  if date.len() != 8 {
-    return None;
-  }
-  let date = NaiveDate::from_ymd_opt(
-    digits(date, 0, 4)? as i32,
-    digits(date, 4, 2)?,
-    digits(date, 6, 2)?,
-  )?;
-  let (hour, minute, second) = match time {
-    Some(time) => (digits(time, 0, 2)?, digits(time, 2, 2)?, digits(time, 4, 2)?),
-    None => (0, 0, 0),
-  };
-  date.and_hms_opt(hour, minute, second)
-}
-
 fn naive_ms(naive: NaiveDateTime, tz_id: &str) -> i64 {
   match timezone(tz_id).from_local_datetime(&naive) {
     LocalResult::Single(value) | LocalResult::Ambiguous(value, _) => value.timestamp_millis(),
@@ -53,10 +24,10 @@ fn naive_ms(naive: NaiveDateTime, tz_id: &str) -> i64 {
 
 fn recompute_ms(moment: &EventMoment, tz_id: &str) -> i64 {
   match moment.original.kind {
+    // One shared parser with reminders: floating/named-zone raw values carry
+    // the authority, including a trailing Z suffix (treated as UTC).
     OriginalDateTimeKind::Floating | OriginalDateTimeKind::NamedTz => {
-      parse_local_raw(&moment.original.raw)
-        .map(|naive| naive_ms(naive, tz_id))
-        .unwrap_or(moment.instant_ms)
+      normalize_floating_start_ms(&moment.original.raw, tz_id).unwrap_or(moment.instant_ms)
     }
     OriginalDateTimeKind::Utc | OriginalDateTimeKind::DateOnly => moment.instant_ms,
   }
@@ -257,7 +228,10 @@ impl CalendarEngine {
   }
 
   pub fn next_event(&self, now_ms: i64) -> Option<CalendarEventView> {
-    self
+    // Display ordering (all-day first) must not decide the next meeting: an
+    // imminent timed event outranks a later all-day event. Select by soonest
+    // eligible start, with id as a stable tie-break.
+    let mut eligible: Vec<&DerivedEvent> = self
       .events
       .iter()
       .filter(|event| {
@@ -265,8 +239,13 @@ impl CalendarEngine {
           && event.source.status != EventStatus::Cancelled
           && event.ends_at > now_ms
       })
-      .map(|event| self.view(event, now_ms))
-      .next()
+      .collect();
+    eligible.sort_by(|a, b| {
+      a.starts_at
+        .cmp(&b.starts_at)
+        .then(a.source.id.cmp(&b.source.id))
+    });
+    eligible.first().map(|event| self.view(event, now_ms))
   }
 }
 
@@ -530,6 +509,31 @@ mod tests {
   }
 
   #[test]
+  fn next_event_prefers_soonest_start_over_later_all_day() {
+    let events = vec![
+      all_day("later-all-day", 27),
+      timed(
+        "soon-timed",
+        "local",
+        "local",
+        utc_ms(25, 10, 0),
+        utc_ms(25, 11, 0),
+        EventStatus::Confirmed,
+        Transparency::Opaque,
+      ),
+    ];
+    let engine = CalendarEngine::new(cache(events), vec![account("local", true, None)], "UTC");
+    let snapshot = engine.snapshot(utc_ms(25, 9, 30));
+    // Display order still places all-day rows first.
+    let displayed: Vec<&str> = snapshot.events.iter().map(|event| event.id.as_str()).collect();
+    assert_eq!(displayed, vec!["later-all-day", "soon-timed"]);
+    // Next-event selection uses soonest eligible start, not display order.
+    let next = snapshot.next_event.unwrap();
+    assert_eq!(next.id, "soon-timed");
+    assert_eq!(engine.next_event(utc_ms(25, 9, 30)).unwrap().id, "soon-timed");
+  }
+
+  #[test]
   fn floating_event_recomputed_with_timezone() {
     let events = vec![timed_raw(
       "floating",
@@ -557,6 +561,33 @@ mod tests {
       }
       _ => panic!("floating fixture must be timed"),
     }
+  }
+
+  #[test]
+  fn named_tz_utc_suffixed_raw_is_recomputed() {
+    // A NamedTz raw carrying a Z suffix is still authoritative; the stored
+    // instant_ms is deliberately wrong so a fallback is visible.
+    let events = vec![timed_raw(
+      "named-z",
+      "local",
+      "local",
+      utc_ms(25, 8, 30),
+      utc_ms(25, 8, 45),
+      "20261125T090000Z",
+      "20261125T100000Z",
+      OriginalDateTimeKind::NamedTz,
+      EventStatus::Confirmed,
+      Transparency::Opaque,
+    )];
+    let before = cache(events);
+    let engine = CalendarEngine::new(
+      before,
+      vec![account("local", true, None)],
+      "America/New_York",
+    );
+    let view = engine.next_event(utc_ms(25, 8, 0)).unwrap();
+    assert_eq!(view.starts_at, utc_ms(25, 9, 0));
+    assert_eq!(view.ends_at, utc_ms(25, 10, 0));
   }
 
   #[test]

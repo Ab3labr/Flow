@@ -135,6 +135,12 @@ fn has_corruption(cache: &CalendarCache, code: &str) -> bool {
   cache.storage_errors.iter().any(|error| error.code == code)
 }
 
+fn cleanup_temp(path: &Path) {
+  if fs::remove_file(path).is_err() {
+    let _ = fs::remove_dir_all(path);
+  }
+}
+
 fn atomic_write(path: &Path, content: &str) -> Result<(), StoreError> {
   let parent = path
     .parent()
@@ -147,9 +153,12 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), StoreError> {
   static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
   let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
   let temp = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), sequence));
-  fs::write(&temp, content).map_err(|error| StoreError::Io(error.to_string()))?;
+  if let Err(error) = fs::write(&temp, content) {
+    cleanup_temp(&temp);
+    return Err(StoreError::Io(error.to_string()));
+  }
   if let Err(error) = fs::rename(&temp, path) {
-    let _ = fs::remove_file(&temp);
+    cleanup_temp(&temp);
     return Err(StoreError::Io(error.to_string()));
   }
   Ok(())
@@ -598,5 +607,33 @@ mod tests {
       Err(StoreError::Io(_))
     ));
     no_temp_files(&dir);
+  }
+
+  #[test]
+  fn temp_is_cleaned_up_when_write_fails() {
+    let dir = TestDir::new("temp-write-failure");
+    let cache = empty_cache();
+    let pid = std::process::id();
+    // Occupy every possible temp path with a directory so fs::write fails
+    // after the unique temp path is chosen. Cleanup must remove that path.
+    let occupied: Vec<PathBuf> = (0..512)
+      .map(|sequence| dir.file(&format!(".local.json.{pid}.{sequence}.tmp")))
+      .collect();
+    for path in &occupied {
+      fs::create_dir(path).unwrap();
+    }
+    assert!(matches!(
+      CalendarStore::save_local(dir.path(), &cache),
+      Err(StoreError::Io(_))
+    ));
+    // All other occupied paths are fixtures; exactly the chosen temp path
+    // must have been cleaned up on the failed write.
+    let remaining = occupied.iter().filter(|path| path.exists()).count();
+    assert_eq!(
+      remaining,
+      occupied.len() - 1,
+      "the temp path chosen for the failed write was left behind"
+    );
+    assert!(!dir.file("local.json").exists());
   }
 }
