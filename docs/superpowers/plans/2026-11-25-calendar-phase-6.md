@@ -2,13 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development with the owner-approved workflow in "Review workflow": one primary implementation agent for all tasks, plus a fresh independent reviewer after each task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build Float's provider-independent calendar engine with local events and ICS support first, while keeping Google/Microsoft OAuth adapters deferred and the React UI provider-agnostic.
+**Goal:** Ship a reliable, provider-independent calendar v1 for a single-user Windows desktop app: local events, local `.ics` imports, reminders, meeting links, and compact-bar integration, with Google/Microsoft and remote feed sync deferred.
 
-**Architecture:** Rust owns persistence, normalization, recurrence expansion, sync, reminders, and all outbound network access. Settings store only persistent account/calendar preferences; runtime sync state lives in memory and is emitted to React. React consumes a read-only `CalendarSnapshot` and preserves the existing Apple-inspired notch and compact-bar UI.
+**Architecture:** Rust owns persistence, normalization, reminders, and file-only `.ics` import. Settings store only persistent account/calendar preferences; runtime state lives in memory and is emitted to React. React consumes a read-only `CalendarSnapshot` and preserves the existing Apple-inspired notch and compact-bar UI. The structures in "Revised architecture" remain extensible for future providers without implementing OAuth or network sync now.
 
-**Tech Stack:** Rust/Tauri 2, serde/serde_json, existing atomic JSON storage pattern, Windows Credential Manager behind `cfg(windows)`, React 19, TypeScript, Tailwind v4, Motion, Vitest. Phase 6C uses `icalendar = "=0.17.17"` with features `parser`, `recurrence`, and `chrono-tz`, an HTTPS client with validated-IP connection pinning, and Tauri's official native file picker for local `.ics` import. Dependency changes remain part of the gated implementation tasks, not this planning step.
+**Tech Stack:** Rust/Tauri 2, serde/serde_json, the accepted atomic JSON storage pattern, `chrono`/`chrono-tz`, React 19, TypeScript, Tailwind v4, Motion, node:test. Local import uses `icalendar = "=0.17.17"` with features `parser`, `recurrence`, and `chrono-tz`, plus Tauri's official native dialog plugin on the Rust side. No HTTPS client, DNS pinning, Credential Manager, or OAuth dependency in this run.
 
-**Spec:** This plan's "Revised architecture" section and the owner-approved direction recorded in the session: local events and ICS first; Google/Microsoft OAuth deferred.
+**Spec:** This plan's "Revised architecture" section plus the owner-approved 2026-11-26 scope revision below: local-first Calendar v1, remote ICS networking deferred, Task 1 preserved.
 
 ## Global Constraints
 
@@ -30,9 +30,26 @@
 - Corrupted calendar data is a recoverable error. `local.json` and `cache.json` are loaded independently; the original bytes must remain in the original file or a quarantine file, never be silently replaced with an empty file, and each failure must surface its own clear runtime error.
 - Local `.ics` import uses only a user-selected file; it must not perform network requests or use Credential Manager. Each import gets a unique calendar/source ID, and imports must be removable independently without overwriting earlier imports.
 
+## Scope revision (owner-approved 2026-11-26)
+
+- Tasks 1 and 2 are accepted and unchanged. Task 1 remains commit `78da69a`; Task 2 remains commits `eb79ee5` and `498f0a4`.
+- The remaining work is three tasks: commands/state/reminders, React wiring, and file-only `.ics` import. Sections C and the remote portions of D/G in "Revised architecture" are design reference for later work, not implementation scope in this run.
+- Essential safeguards stay: no silent data loss, reliable local persistence, stable event IDs, correct event selection, basic reminder lifecycle, safe imported files, and caller-supplied timezone recomputation.
+- Deferred: remote ICS fetching, DNS pinning, redirect revalidation, Credential Manager/secret store, `reqwest`, ETag/validator sync, Google/Microsoft OAuth, and advanced optimization or resource-management systems.
+
+## Verified baseline for the first four safeguards
+
+Verified directly on 2026-11-26 at clean HEAD `498f0a4`; no implementation report was trusted without code and test evidence.
+
+- File-scoped corruption recovery is present in `src-tauri/src/calendar/store.rs:113-132,171-249` and committed in `eb79ee5` plus `498f0a4`; tests `corrupt_local_storage_is_quarantined_and_exposed`, `corrupt_provider_cache_is_quarantined_and_exposed`, `corrupt_local_bytes_are_preserved`, `corrupt_provider_bytes_are_preserved`, `corrupt_local_does_not_hide_valid_provider_cache`, `corrupt_provider_cache_does_not_hide_valid_local_events`, and `both_corrupt_files_return_two_errors` passed in the fresh `cargo test` run.
+- Atomic hidden temp + rename writes and cleanup on both write and rename failure are present in `src-tauri/src/calendar/store.rs:138-165`; tests `atomic_temp_files_are_cleaned_up` and `temp_is_cleaned_up_when_write_fails` passed.
+- Persisted monotonic local IDs and restart-safe CRUD are present in `src-tauri/src/calendar/adapters/local.rs:141-196`; tests `create_update_delete_uses_monotonic_ids_and_persists`, `create_edit_delete_persists`, and `restart_reload_restores_events_and_id_counter` passed.
+- Soonest eligible `next_event` with stable tie-break is present in `src-tauri/src/calendar/engine.rs:129-135,230-249`; display order stays all-day-first. Tests `next_event_prefers_soonest_start_over_later_all_day`, `next_event_excludes_past_cancelled_transparent_and_hidden_calendars`, `next_event_selects_all_day_event`, `sorts_all_day_before_timed_events`, and `sorts_equal_starts_by_id` passed.
+- Fresh result: `cd src-tauri && cargo test` → `191 passed; 0 failed`, plus `0 passed; 0 failed` for binary and doc-test targets. Only the two pre-existing `src/notes.rs` dead-code warnings remain.
+
 ## Review workflow
 
-- Use **one primary implementation agent** for all seven tasks, resumed by session id so it retains continuity over shared models, storage, and command registration.
+- Use **one primary implementation agent** for the three remaining tasks, resumed by session id so it retains continuity over shared models, storage, and command registration.
 - After each task, dispatch a **fresh independent reviewer** with the task brief, implementer report, and diff package. The reviewer must not be a subagent of the implementation agent.
 - Resolve all Critical/Important review findings before starting the next task. Record the resolution in the ledger.
 - Do **not** parallelize implementation work across tasks or subagents. Shared models, persistence, and command registration are single-writer boundaries.
@@ -40,13 +57,13 @@
 
 ## Review Focus
 
-- **Persistent metadata vs runtime state:** a sync error, status, or transient calendar error must never be written to `settings.json`. Covered by Task 1 settings serialization tests and Task 3 command tests.
-- **Time fidelity across restart:** all-day dates, original RFC 5545 date/time values, offsets, timezone IDs, and recurrence identity must survive cache reload. Covered by Task 1 serde round-trip tests and Task 6 fixture tests.
-- **Corrupt storage recovery:** damaged `local.json` and `cache.json` must be handled independently: original bytes preserved/quarantined, no empty replacement, separate runtime errors, and writes blocked only for the affected file. Covered by Task 2 store tests and Task 3 command tests.
-- **Hostile ICS input:** `http://`, private/loopback hosts, hostile redirects, oversized bodies, timeouts, URL secrets in logs, DNS rebinding, and unsupported VTIMEZONE definitions must fail safely. Covered by Task 5 policy tests, Task 6 parser tests, and Task 7 fetch tests.
-- **Reminder correctness around time changes:** startup, sleep/wake, clock jumps, timezone changes, cancellation, rescheduling, overlap, floating-time normalization, and restart behavior must not produce stale or duplicate compact-bar reminders. Covered by Task 2 reminder-state tests.
-- **Next-event correctness:** cancelled, transparent/free, hidden, past, all-day, and equal-start events must produce deterministic next-event selection. Covered by Task 2 engine tests.
-- **Local ICS import:** native file picker, 5 MiB cap, no network, no secret store, unique calendar/source ID per imported file, no overwrite of earlier imports, and independent removal. Covered by Task 7 import tests.
+- **Persistent metadata vs runtime state:** sync status, errors, and transient import state must never be written to `settings.json`. Covered by Task 1 settings serialization tests and Task 3 command tests.
+- **Time fidelity across restart:** all-day dates, original RFC 5545 date/time values, offsets, timezone IDs, and recurrence identity must survive cache reload. Covered by Task 1 serde tests, Task 2 engine tests, and Task 5 parser/import tests.
+- **Corrupt storage recovery:** damaged `local.json` and `cache.json` must be handled independently: original bytes preserved/quarantined, no empty replacement, separate runtime errors, and writes blocked only for the affected file. Already covered by Task 2 store tests; Task 3 command tests verify the commands surface them.
+- **Hostile local ICS input:** oversized files, wrong extensions, unsupported custom `VTIMEZONE`, cancelled events, and recurrence exceptions must fail visibly without losing previous imports. Covered by Task 5 parser and import tests. Remote-host/redirect/DNS threats are explicitly deferred.
+- **Reminder correctness around time changes:** startup, sleep/wake, clock jumps, timezone changes, cancellation, rescheduling, overlap, floating-time normalization, and restart behavior must not produce stale or duplicate compact-bar reminders. Covered by Task 2 reminder tests; Task 3 verifies command-driven emission.
+- **Next-event correctness:** cancelled, transparent/free, hidden, past, all-day, and equal-start events must produce deterministic next-event selection. Covered by Task 2 engine tests and Task 3 command tests.
+- **Local ICS import identity:** native file picker, 5 MiB cap, no network, no secret store, unique calendar/source ID per imported file, no overwrite of earlier imports, and independent removal. Covered by Task 5 import tests.
 
 ---
 
@@ -291,26 +308,30 @@ No UI wiring begins until these pass at the Rust/command layer:
 
 ## Rust
 
-- Create `src-tauri/src/calendar/mod.rs` — module wiring, state, commands, scheduler.
-- Create `src-tauri/src/calendar/model.rs` — canonical and view DTOs.
-- Create `src-tauri/src/calendar/store.rs` — `local.json` and `cache.json`, atomic writes, load/save.
-- Create `src-tauri/src/calendar/engine.rs` — aggregation, sorting, next-event selection, snapshot construction.
-- Create `src-tauri/src/calendar/reminders.rs` — reminder key state and evaluation.
-- Create `src-tauri/src/calendar/meetings.rs` — meeting URL extraction/provider detection.
-- Create `src-tauri/src/calendar/adapters/mod.rs` — adapter interface and enum dispatch.
-- Create `src-tauri/src/calendar/adapters/local.rs` — local event adapter.
-- Create `src-tauri/src/calendar/adapters/ics.rs` — ICS adapter orchestration.
-- Create `src-tauri/src/calendar/ics/policy.rs` — URL/IP/redirect validation.
-- Create `src-tauri/src/calendar/ics/fetch.rs` — HTTPS fetch with validated-IP pinning, timeout/body cap.
-- Create `src-tauri/src/calendar/ics/import.rs` — pure local `.ics` file import (validation + parse + create uniquely identified imported calendar; removal by calendar ID).
-- Create `src-tauri/src/calendar/ics/parse.rs` — parser/recurrence mapping and controlled timezone errors.
-- Create `src-tauri/src/calendar/ics/fixtures/*.ics` — recurrence/timezone/all-day/VTIMEZONE fixtures.
-- Create `src-tauri/src/calendar/secret_store.rs` — secret-store trait, in-memory mock, Windows Credential Manager impl.
-- Modify `src-tauri/src/lib.rs` — settings shape, command registration, calendar state setup, thread startup.
-- Modify `src-tauri/Cargo.toml` only in dependency-gated tasks.
-- Modify `src-tauri/capabilities/default.json` only if a frontend-side dialog API is chosen instead of the Rust-side picker.
+**Current v1 files (Tasks 1-5):**
+
+- `src-tauri/src/calendar/mod.rs` — module wiring only; accepted in Task 2.
+- `src-tauri/src/calendar/model.rs` — canonical and view DTOs; accepted in Task 1.
+- `src-tauri/src/calendar/store.rs` — `local.json` and `cache.json`, atomic writes, load/save; accepted in Task 2.
+- `src-tauri/src/calendar/engine.rs` — aggregation, sorting, next-event selection, snapshot construction; accepted in Task 2.
+- `src-tauri/src/calendar/reminders.rs` — reminder key state and evaluation; accepted in Task 2.
+- `src-tauri/src/calendar/meetings.rs` — meeting URL extraction/provider detection; accepted in Task 2.
+- `src-tauri/src/calendar/adapters/mod.rs` and `adapters/local.rs` — adapter wiring and local event CRUD; accepted in Task 2.
+- Create `src-tauri/src/calendar/state.rs` — shared state, command handlers, and the single reminder thread (Task 3).
+- Create `src-tauri/src/calendar/ics/mod.rs`, `ics/parse.rs`, `ics/import.rs` — module wiring, bounded RFC 5545 parsing, and pure local import (Task 5).
+- Create `src-tauri/src/calendar/ics/fixtures/*.ics` — minimal recurrence/timezone/all-day/cancellation fixtures (Task 5).
+- Modify `src-tauri/src/lib.rs` — command registration and calendar state setup (Tasks 3 and 5).
+- Modify `src-tauri/Cargo.toml` and `Cargo.lock` only in the dependency-gated import task.
+- Create `src-tauri/tests/calendar_commands.rs` and `src-tauri/tests/calendar_local_import.rs` for command/import acceptance.
 - Modify `docs/DECISIONS.md`, `docs/PRIVACY.md`, `docs/PROGRESS.md` per task.
-- Create `src-tauri/tests/calendar_*.rs` as needed for command-level acceptance.
+
+**Deferred files (do not create in this run):**
+
+- `src-tauri/src/calendar/ics/policy.rs` — URL/IP/redirect validation.
+- `src-tauri/src/calendar/ics/fetch.rs` — HTTPS fetch with validated-IP pinning, timeout/body cap.
+- `src-tauri/src/calendar/adapters/ics.rs` — remote feed sync orchestration.
+- `src-tauri/src/calendar/secret_store.rs` — secret-store trait and Windows Credential Manager implementation.
+- `src-tauri/capabilities/default.json` — only if a frontend-side dialog API is chosen instead of the Rust-side picker.
 
 ## Frontend
 
@@ -479,44 +500,66 @@ git commit -m "feat(calendar): add local store, engine, and reminders"
 
 ---
 
-## Task 3: Tauri commands and Phase 6A acceptance gate
+## Task 3: Local commands, state, events, and reminders — Phase 6A gate
 
 **Files:**
+- Create: `src-tauri/src/calendar/state.rs`
 - Modify: `src-tauri/src/calendar/mod.rs`
 - Modify: `src-tauri/src/lib.rs:17-45`, `src-tauri/src/lib.rs:152-176`
 - Create: `src-tauri/tests/calendar_commands.rs`
 - Modify: `docs/PROGRESS.md`
 
 **Interfaces:**
-- Consumes: Task 2 store/engine/reminder interfaces.
+- Consumes: `CalendarStore`, `CalendarCache`, `LocalAdapter`, `LocalEventDraft`, `CalendarEngine`, `ReminderState`, `CalendarSnapshot` from Task 2.
 - Produces:
-  - `calendar_get_state() -> Result<CalendarSnapshot, String>`
+  - `CalendarState::new(config_dir: PathBuf) -> Result<CalendarState, String>`
+  - `calendar_get_state(tz_id: String) -> Result<CalendarSnapshot, String>`
   - `calendar_add_event(input: LocalEventDraft) -> Result<CalendarSnapshot, String>`
   - `calendar_update_event(id: String, input: LocalEventDraft) -> Result<CalendarSnapshot, String>`
   - `calendar_delete_event(id: String) -> Result<CalendarSnapshot, String>`
   - `calendar_set_account_visible(id: String, visible: bool) -> Result<CalendarSnapshot, String>`
   - `calendar_set_calendar_visible(account_id: String, calendar_id: String, visible: bool) -> Result<CalendarSnapshot, String>`
-  - `calendar_refresh(account_id: Option<String>) -> Result<CalendarSnapshot, String>` — local-only no-op in 6A
-  - `calendar_changes() -> Result<Vec<String>, String>` — test-only diagnostic hook if needed
-  - Event: `calendar-changed`
-  - Event: `calendar-reminder`
+  - `calendar_refresh() -> Result<CalendarSnapshot, String>` — local-only no-op
+  - `calendar_open_url(url: String) -> Result<(), String>` — validates `https://` then opens with the existing explorer.exe pattern behind `#[cfg(windows)]`
+  - `calendar_changes() -> Result<Vec<String>, String>` — test-only diagnostic hook for emitted event payloads
+  - Events: `calendar-changed`, `calendar-reminder`
+  - Internal: one `Arc<Mutex<CalendarState>>` holding `cache`, `accounts`, `engine`, `reminder_state`, `config_dir`, and `tz_id`.
+
+**Architecture decisions:**
+- `calendar_get_state(tz_id)` is the timezone entry point. The React service supplies `Intl.DateTimeFormat().resolvedOptions().timeZone`; the state stores it and rebuilds the engine when it changes. No `iana-time-zone` dependency.
+- All mutations use dedicated Rust load-modify-save helpers. TypeScript never writes `settings.json` or the calendar cache directly.
+- One 30-second reminder thread evaluates the current engine snapshot. A clock jump larger than five minutes or a timezone identity change is handled by `ReminderState`; sleep/wake needs no separate OS hook because the next tick recomputes.
+- Emit `calendar-changed` after every successful mutation and `calendar-reminder` with the first candidate only. An empty evaluation clears the compact-bar reminder state on the frontend.
+- Storage errors are copied into every `CalendarSnapshot`; writes remain blocked only for the corresponding corrupt file.
 
 - [ ] **Step 1: Write failing command acceptance tests**
 
-In `src-tauri/tests/calendar_commands.rs`, add `phase6a_create_edit_delete_persists`, `phase6a_restart_recovery`, `phase6a_sorting_is_deterministic`, `phase6a_next_event_selection_is_correct`, `phase6a_snapshot_contains_only_view_fields`, `phase6a_corrupt_local_storage_is_exposed_and_not_overwritten`, `phase6a_corrupt_provider_cache_is_exposed_and_not_overwritten`, `phase6a_local_mutations_blocked_while_local_storage_corrupt`, and `phase6a_cache_mutations_blocked_while_provider_cache_corrupt`.
+In `src-tauri/tests/calendar_commands.rs`, add:
+  - `phase6a_create_edit_delete_persists`
+  - `phase6a_restart_recovery`
+  - `phase6a_sorting_is_deterministic`
+  - `phase6a_next_event_selection_is_correct`
+  - `phase6a_reminder_fires_once_and_clears_after_start`
+  - `phase6a_snapshot_contains_only_view_fields`
+  - `phase6a_corrupt_local_storage_is_exposed_and_blocks_only_local_writes`
+  - `phase6a_corrupt_provider_cache_is_exposed_and_blocks_only_cache_writes`
+  - `phase6a_timezone_change_recomputes_floating_event`
+  - `phase6a_open_url_rejects_non_https`
 
-- [ ] **Step 2: Run acceptance tests**
+Use real temp config directories. Assertions must include reload after restart, exact deterministic IDs/order, one reminder payload within the five-minute window, no late reminder after start, and no canonical extra fields in snapshots.
+
+- [ ] **Step 2: Run command tests**
 
 Run: `cd src-tauri && cargo test --test calendar_commands`
 Expected: FAIL because commands are not registered.
 
-- [ ] **Step 3: Implement command handlers and shared state**
+- [ ] **Step 3: Implement `CalendarState` and command handlers**
 
-Use `app.manage(Arc<Mutex<CalendarState>>)` and a named `float-calendar` scheduler thread. Commands mutate metadata via dedicated load-modify-save Rust functions; do not save whole settings from TypeScript. If `CalendarState` contains a storage error for the file a command would write, that command returns `StorageUnavailable` before touching disk.
+Create `src-tauri/src/calendar/state.rs` with the interfaces above. Keep command bodies thin: load cache/settings, apply the Task 2 adapter or engine operation, call `CalendarStore::save`, rebuild the engine, emit `calendar-changed`, and return the snapshot. Do not add a generic repository layer or extra scheduler abstraction.
 
-- [ ] **Step 4: Implement event emission**
+- [ ] **Step 4: Implement reminder emission**
 
-Emit `calendar-changed` after every successful mutation and `calendar-reminder` from the reminder scheduler. Include the current `storage_errors` list in every `CalendarSnapshot` payload so React can show controlled recovery messages for each affected file. Never include canonical extra fields, file contents, or secrets in reminder payloads.
+Start one named `float-calendar-reminders` thread in state setup. Every 30 seconds it takes the mutex, rebuilds the engine snapshot with the stored `tz_id`, calls `ReminderState::evaluate`, and emits only the first candidate as `calendar-reminder`; an empty result emits a clearing payload. Never include event bodies, file contents, or secrets in reminder payloads.
 
 - [ ] **Step 5: Run command tests**
 
@@ -526,11 +569,11 @@ Expected: PASS.
 - [ ] **Step 6: Run full Rust checks**
 
 Run: `cd src-tauri && cargo test && cargo check`
-Expected: PASS.
+Expected: PASS, with only the two pre-existing `src/notes.rs` warnings.
 
-- [ ] **Step 7: Verify Phase 6A gate manually**
+- [ ] **Step 7: Manual smoke**
 
-Run: `pnpm tauri dev` only if needed to confirm the app starts. No calendar UI wiring is required. Confirm logs contain no calendar content at error level.
+Run `pnpm tauri dev` only if command wiring needs confirmation. No calendar UI is required yet. Confirm logs contain no calendar content at error level.
 
 - [ ] **Step 8: Mark Phase 6A complete and commit**
 
@@ -539,401 +582,186 @@ git add src-tauri docs/PROGRESS.md
 git commit -m "feat(calendar): complete phase 6a local engine gate"
 ```
 
-**Phase 6A acceptance criteria:** create/edit/delete works, data survives restart, sorting is deterministic, next-event selection is correct, reminder tests pass, corrupt local/provider storage is preserved/quarantined and surfaced independently, writes are blocked only for the affected file, and no UI wiring has started.
+**Phase 6A acceptance criteria:** create/edit/delete works through commands, data survives restart, sorting and next-event selection are deterministic, reminders appear once and do not fire late, snapshots expose storage errors independently, writes are blocked only for the affected corrupt file, caller timezone changes recompute floating events, non-HTTPS meeting URLs are rejected, and no calendar UI wiring has started.
 
 ---
 
 ## Task 4: React read model and UI wiring — Phase 6B
 
 **Files:**
-- Modify: `src/services/index.ts:19`
+- Modify: `src/services/index.ts`
+- Modify: `src/services/types.ts`
 - Create: `src/services/tauriCalendarService.ts`
 - Create: `src/services/calendarFormat.ts`
 - Create: `src/live/useCalendarEvents.ts`
 - Create: `src/live/calendarActivity.ts`
 - Create: `src/components/CalendarEventEditor.tsx`
-- Modify: `src/services/types.ts`
-- Modify: `src/components/Notch.tsx:170-222`, `src/components/Notch.tsx:792-834`, `src/components/Notch.tsx:1007-1090`
-- Modify: `src/components/CalendarView.tsx`, `src/components/EventCard.tsx`, `src/components/CalendarConnect.tsx`, `src/components/SettingsView.tsx`
+- Modify: `src/components/Notch.tsx`, `src/components/CalendarView.tsx`, `src/components/EventCard.tsx`, `src/components/CalendarConnect.tsx`, `src/components/SettingsView.tsx`
 - Modify: `src/live/priorities.ts`
-- Test: `src/services/calendarFormat.test.ts`, `src/live/calendarActivity.test.ts`, `src/components/CalendarView.test.tsx`
-- Modify: `docs/LAYOUT.md` only if dimensions change, `docs/PROGRESS.md`
+- Test: `src/services/calendarFormat.test.ts`, `src/services/tauriCalendarService.test.ts`, `src/live/calendarActivity.test.ts`, `src/components/CalendarView.test.tsx`
+- Modify: `docs/PROGRESS.md`; modify `docs/LAYOUT.md` only if a dimension actually changes.
 
 **Interfaces:**
-- Consumes: all Task 3 commands/events.
+- Consumes: all Task 3 commands/events and `CalendarSnapshot` DTOs.
 - Produces:
   - `calendarService.getState(): Promise<CalendarSnapshot>`
   - `calendarService.subscribe(listener: (snapshot: CalendarSnapshot) => void): () => void`
-  - `calendarService.refresh(accountId?: string): Promise<void>`
+  - `calendarService.refresh(): Promise<void>`
   - `calendarService.addEvent(draft: LocalEventDraft): Promise<void>`
   - `calendarService.updateEvent(id: string, draft: LocalEventDraft): Promise<void>`
   - `calendarService.deleteEvent(id: string): Promise<void>`
+  - `calendarService.setAccountVisible(id: string, visible: boolean): Promise<void>`
+  - `calendarService.setCalendarVisible(accountId: string, calendarId: string, visible: boolean): Promise<void>`
   - `calendarService.join(url: string): Promise<void>`
   - `useCalendarEvents(): { snapshot, events, nextEvent, refresh }`
-  - `buildCalendarActivity(nextEvent): LiveActivity | null`
+  - `buildCalendarActivity(nextEvent: CalendarEventView): LiveActivity | null`
+
+**Architecture decisions:**
+- Wire the existing calendar components to real data; do not rebuild their visuals, copy, spacing, or animations.
+- `CalendarEventEditor` reuses existing pill/input styling and supports title, start/end, all-day, description, location, and delete. It writes only through `calendarService`.
+- `calendarService.getState()` computes the browser timezone once and passes it as `tzId`; subsequent invocations reuse the last snapshot cache.
+- `calendar-reminder` replaces the existing JavaScript reminder timer/ref logic in `Notch.tsx`. Use only the first candidate; clear the activity on an empty payload.
+- `calendarUpcoming` is a persistent compact-bar priority between music and timer. Keep `meetingReminder = 80` unchanged.
+- `CalendarConnect.tsx` hides provider-specific sign-in UI in real mode for v1 and shows only the local calendar plus file-import affordance added in Task 5.
 
 - [ ] **Step 1: Write failing formatter tests**
 
-Add tests in `calendarFormat.test.ts` for real date label, all-day label, live state, 12/24-hour time formatting, and Webex detection.
+Add `calendarFormat.test.ts` cases for real date label, all-day label, live state, 12/24-hour time, and Webex detection. Run `pnpm test calendarFormat`; expected FAIL.
 
-- [ ] **Step 2: Run formatter tests**
+- [ ] **Step 2: Implement `calendarFormat.ts`**
 
-Run: `pnpm test calendarFormat`
-Expected: FAIL because `calendarFormat.ts` does not exist.
+Use pure helpers only. No provider logic and no network access.
 
-- [ ] **Step 3: Implement `calendarFormat.ts`**
+- [ ] **Step 3: Write failing service tests**
 
-Implement pure helpers only. Do not put provider logic here.
+Add `tauriCalendarService.test.ts` cases for service selection under mock mode, snapshot-then-listen, stale-payload guards, `tzId` forwarding, and `join` invoking `calendar_open_url` only for an https URL. Run `pnpm test calendarService`; expected FAIL.
 
-- [ ] **Step 4: Write failing service selection test**
+- [ ] **Step 4: Implement `tauriCalendarService.ts` and service selection**
 
-Add a test asserting `src/services/index.ts` exports mock `calendarService` under mock mode and Tauri `calendarService` otherwise, following existing service-selection pattern.
+Use `invoke`, `registerTauriListener`, and the existing mock/tauri service pattern. Cache the last snapshot; never store tokens, secrets, or raw provider data.
 
-- [ ] **Step 5: Run service test**
+- [ ] **Step 5: Write failing compact activity tests**
 
-Run: `pnpm test calendarService`
-Expected: FAIL because `tauriCalendarService.ts` does not exist.
+Add `calendarActivity.test.ts` asserting one stable `calendar-next` activity, `calendarUpcoming` priority, `hover: "expand"`, no activity for no next event, and stable renderer identity for repeated calls. Run `pnpm test calendarActivity`; expected FAIL.
 
-- [ ] **Step 6: Implement `tauriCalendarService.ts`**
+- [ ] **Step 6: Implement compact activity and priority**
 
-Use `invoke`, `registerTauriListener`, snapshot-then-listen, and stale-payload guards. Cache the last snapshot; never store tokens or raw provider data.
+Create `src/live/calendarActivity.ts` and add `calendarUpcoming` to `src/live/priorities.ts`. Do not change other priorities or music behavior.
 
-- [ ] **Step 7: Write failing compact activity test**
+- [ ] **Step 7: Write failing CalendarView tests**
 
-Add `calendarActivity.test.ts` asserting:
-  - next event produces one persistent activity with stable id `calendar-next`,
-  - `priority` equals the new `calendarUpcoming` value,
-  - no activity for cancelled/no next event,
-  - `hover: "expand"` opens the Calendar tab,
-  - repeated calls with the same event preserve renderer identity.
+Add `CalendarView.test.tsx` cases for no accounts, empty day, local storage error, both storage errors, all-day event, floating-time event, live event, deterministic order, and Join button presence. Use provider-neutral fixtures. Run `pnpm test CalendarView`; expected FAIL.
 
-- [ ] **Step 8: Run compact activity test**
+- [ ] **Step 8: Wire UI and reminders**
 
-Run: `pnpm test calendarActivity`
-Expected: FAIL because `calendarActivity.ts` does not exist.
+Replace mock accounts/events in `Notch.tsx` with `useCalendarEvents()`. Wire Add/Edit/Delete, visibility toggles, Join, non-sensitive recovery messages, and Rust reminder events. Remove the local JS reminder timer/ref logic. Keep hardcoded design values intact except the real date label.
 
-- [ ] **Step 9: Implement compact activity**
-
-Add `calendarUpcoming` priority between music and timer. Keep the existing `meetingReminder = 80` unchanged.
-
-- [ ] **Step 10: Write failing UI state tests**
-
-Add `CalendarView.test.tsx` cases for no accounts, empty day, sync error, local storage error, provider cache error, both storage errors, all-day event, floating-time event, live event, and Join button presence. Use provider-neutral fixtures only.
-
-- [ ] **Step 11: Run UI tests**
-
-Run: `pnpm test CalendarView`
-Expected: FAIL because UI still reads mock-only state.
-
-- [ ] **Step 12: Wire UI to `useCalendarEvents`**
-
-Replace mock accounts/events in `Notch.tsx`. Remove hardcoded date. Wire Add/Edit/Delete, visibility toggles, reconnect/remove, Join, and non-sensitive recovery messages for each storage error. Hide iCloud in real mode.
-
-- [ ] **Step 13: Replace JS meeting reminder effect**
-
-Consume Rust `calendar-reminder` events and register the existing transient meeting compact activity with the stable renderer. Remove `Notch.tsx` local reminder timer/ref logic.
-
-- [ ] **Step 14: Decide and document URL opening**
-
-Use a Rust-side OS-open command after explicit user action. If a new opener dependency/capability is required, add its one-line justification to `docs/DECISIONS.md` in this task. No automatic URL opening.
-
-- [ ] **Step 15: Run frontend verification**
+- [ ] **Step 9: Run frontend verification**
 
 Run: `pnpm test && pnpm exec tsc --noEmit && pnpm build`
 Expected: PASS.
 
-- [ ] **Step 16: Verify UI manually**
+- [ ] **Step 10: Manual acceptance**
 
-Run: `pnpm tauri dev`; confirm cached events appear, Add/Edit/Delete work, restart preserves events, compact bar shows next event, and 5-minute reminders still appear once.
+Run `pnpm tauri dev`; confirm cached events appear, Add/Edit/Delete work, restart preserves events, compact bar shows the next event, and a five-minute reminder appears once.
 
-- [ ] **Step 17: Mark Phase 6B complete and commit**
+- [ ] **Step 11: Mark Phase 6B complete and commit**
 
 ```bash
-git add src docs/DECISIONS.md docs/LAYOUT.md docs/PROGRESS.md
-git commit -m "feat(calendar): wire phase 6b calendar UI"
+git add src docs/PROGRESS.md
+git commit -m "feat(calendar): wire local calendar UI"
 ```
 
-**Phase 6B acceptance criteria:** UI uses real local events only, design language is preserved, compact bar shows next event, reminders come from Rust, and no provider-specific API appears in React.
+**Phase 6B acceptance criteria:** UI uses real local events through the service layer, existing design language is preserved, compact bar shows the correct next event, reminders come from Rust, Join opens only safe https URLs, no provider-specific API appears in React, and mock mode still works for development.
 
 ---
 
-## Task 5: Secret store and ICS URL security — Phase 6C part 1
+## Task 5: File-only local `.ics` import — Phase 6C-lite
 
 **Files:**
-- Create: `src-tauri/src/calendar/secret_store.rs`
 - Create: `src-tauri/src/calendar/ics/mod.rs`
-- Create: `src-tauri/src/calendar/ics/policy.rs`
-- Test: inline Rust tests in `secret_store.rs` and `ics/policy.rs`
-- Modify: `src-tauri/Cargo.toml` only if `url` is not already available, `docs/DECISIONS.md`, `docs/PRIVACY.md`, `docs/PROGRESS.md`
-
-**Interfaces:**
-- Consumes: `CalendarAccountMeta.source_ref`.
-- Produces:
-  - `trait SecretStore { fn write(&self, target: &str, value: &str) -> Result<(), SecretError>; fn read(&self, target: &str) -> Result<Option<String>, SecretError>; fn delete(&self, target: &str) -> Result<(), SecretError>; }`
-  - `fn ics_target_name(account_id: &str) -> String`
-  - `trait ResolveHosts { fn resolve(&self, host: &str) -> Result<Vec<IpAddr>, DnsError>; }`
-  - `fn validate_ics_url(input: &str, resolver: &impl ResolveHosts) -> Result<ValidatedIcsUrl, IcsPolicyError>`
-  - `fn validate_ics_redirect(current: &ValidatedIcsUrl, location: &str, resolver: &impl ResolveHosts) -> Result<ValidatedIcsUrl, IcsPolicyError>`
-  - `fn redact_ics_log(input: &str) -> &'static str`
-
-`ValidatedIcsUrl` contains the host, port, and the validated IP set. It is consumed by the `reqwest::dns::Resolve` implementation in Task 7; the hostname is never handed back to the system resolver.
-
-**Dependency gate:**
-- Enable `windows` leaf feature `Win32_Security_Credentials` behind `#[cfg(windows)]`. Add a one-line justification in `docs/DECISIONS.md`. Non-Windows uses an in-memory mock.
-
-- [ ] **Step 1: Write failing URL policy tests**
-
-Add tests: `rejects_http`, `rejects_non_https_scheme`, `rejects_userinfo`, `rejects_loopback_host`, `rejects_private_ipv4`, `rejects_private_ipv6`, `rejects_ipv4_mapped_ipv6`, `allows_public_https_url`, `resolves_hostname_exactly_once`, `pins_all_validated_addresses`, `rejects_if_any_resolved_address_is_private`, `redirect_revalidates_scheme_host_and_dns`, and `redact_never_returns_url_parts`.
-
-- [ ] **Step 2: Run policy tests**
-
-Run: `cd src-tauri && cargo test calendar::ics::policy`
-Expected: FAIL because `validate_ics_url` does not exist.
-
-- [ ] **Step 3: Implement URL policy**
-
-Implement exact rules from "Revised architecture C". Use `url` parsing only if already available; otherwise add it with a decision note. DNS is injectable through `ResolveHosts`; production uses one OS/async resolver call per host and returns only validated IPs, while tests use a fake resolver that records call counts. Fail closed if any returned address is disallowed. Redirect validation must call the same function with the current validated URL so no hostname escapes revalidation.
-
-- [ ] **Step 4: Write failing secret-store tests**
-
-Add `mock_store_round_trip_and_delete` and `target_name_contains_no_secret`.
-
-- [ ] **Step 5: Run secret-store tests**
-
-Run: `cd src-tauri && cargo test calendar::secret_store`
-Expected: FAIL because `SecretStore` does not exist.
-
-- [ ] **Step 6: Implement secret-store abstraction**
-
-Implement in-memory mock for all platforms and `#[cfg(windows)]` Credential Manager implementation using `CRED_TYPE_GENERIC`, target `Float/calendar/ics/{account_id}`. Never log the secret value.
-
-- [ ] **Step 7: Update docs and commit**
-
-Update `docs/PRIVACY.md` with the Credential Manager target inventory and `docs/DECISIONS.md` with the feature justification.
-
-```bash
-git add src-tauri docs/DECISIONS.md docs/PRIVACY.md docs/PROGRESS.md
-git commit -m "feat(calendar): add secret store and ICS URL policy"
-```
-
----
-
-## Task 6: RFC 5545 parser and recurrence fixtures — Phase 6C part 2
-
-**Files:**
 - Create: `src-tauri/src/calendar/ics/parse.rs`
-- Create: `src-tauri/src/calendar/ics/fixtures/weekly.ics`
-- Create: `src-tauri/src/calendar/ics/fixtures/exdate_exception_cancel.ics`
-- Create: `src-tauri/src/calendar/ics/fixtures/dst_europe_berlin.ics`
-- Create: `src-tauri/src/calendar/ics/fixtures/all_day.ics`
-- Create: `src-tauri/src/calendar/ics/fixtures/floating_time.ics`
-- Create: `src-tauri/src/calendar/ics/fixtures/vtimezone_iana.ics`
-- Create: `src-tauri/src/calendar/ics/fixtures/vtimezone_custom_unsupported.ics`
-- Test: inline tests in `parse.rs`
-- Modify: `src-tauri/Cargo.toml`, `docs/DECISIONS.md`, `docs/PRIVACY.md`
-
-**Dependency gate:**
-- Add exactly `icalendar = { version = "=0.17.17", default-features = false, features = ["parser", "recurrence", "chrono-tz"] }`. Verified feature list from the published 0.17.17 manifest: `default = ["parser"]`, `parser`, `recurrence = ["dep:rrule", "chrono-tz", "dep:thiserror"]`, `chrono-tz`, `strict-dates`.
-- One-line justification for `docs/DECISIONS.md`: maintained RFC 5545 parser whose `RRuleSet` covers bounded RRULE/RDATE/EXDATE expansion; no manual recurrence implementation.
-- Do not add `rrule2`. Add direct `chrono`/`chrono-tz` only if needed for public model types; justify in `docs/DECISIONS.md`.
-
-**Interfaces:**
-- Consumes: raw ICS bytes and `SyncHorizon`.
-- Produces:
-  - `fn parse_ics(bytes: &[u8], horizon: SyncHorizon) -> Result<ParsedIcs, ParseError>`
-  - `ParsedIcs { events: Vec<StoredCalendarEvent>, tombstones: Vec<String>, calendar_name: Option<String> }`
-  - `ParseError::UnsupportedTimezone { tzid_hint: Option<String> }` for non-IANA `TZID`s, surfaced as a controlled runtime error
-
-- [ ] **Step 1: Write failing recurring-event tests**
-
-Add tests: `weekly_rule_expands_within_horizon`, `monthly_rule_expands_within_horizon`, `weekly_rule_preserves_series_id`, `rdate_adds_instance`, and `occurrence_has_recurrence_id`.
-
-- [ ] **Step 2: Run recurring tests**
-
-Run: `cd src-tauri && cargo test calendar::ics::parse::tests::weekly`
-Expected: FAIL because `parse_ics` does not exist.
-
-- [ ] **Step 3: Implement base parser mapping**
-
-Parse into `Calendar` and iterate `calendar.calendar_events()` so DATE-only recurrences use the calendar timezone. Map ICS `VEVENT` fields to `StoredCalendarEvent`; preserve raw `DTSTART`, `DTEND`, `TZID`, `UID`, `SEQUENCE`, `RECURRENCE-ID`, `RRULE`, `RDATE`, `EXDATE`, `STATUS`, and `TRANSP`. Use `CalendarEvent::get_recurrence()`/`RRuleSet`; do not hand-roll RRULE parsing.
-
-- [ ] **Step 4: Write failing exception/cancellation tests**
-
-Add tests: `exdate_removes_instance`, `recurrence_id_exception_overrides_instance`, `recurrence_id_exception_preserves_raw_identity`, `status_cancelled_standalone_produces_tombstone`, `status_cancelled_exception_suppresses_one_occurrence`, and `status_cancelled_master_removes_series`.
-
-- [ ] **Step 5: Run exception tests**
-
-Run: `cd src-tauri && cargo test calendar::ics::parse::tests::exception`
-Expected: FAIL.
-
-- [ ] **Step 6: Implement recurrence-set handling**
-
-Use `icalendar`'s recurrence support only. Build `RRuleSet` with `CalendarEvent::get_recurrence()` and expand via `all(limit)` under a `SyncHorizon`-derived bound; never use `all_unchecked()`. Group by `UID`, expand the master, then apply `RECURRENCE-ID` overrides and EXDATE/RDATE results. Apply cancellation explicitly per "Revised architecture D".
-
-- [ ] **Step 7: Write failing timezone/all-day tests**
-
-Add tests: `europe_berlin_dst_keeps_wall_time`, `utc_event_preserves_z_raw_value`, `floating_time_preserves_raw_value`, `floating_time_recomputed_by_engine`, `all_day_uses_exclusive_end_date`, `next_view_labels_all_day`, `iana_vtimezone_definition_is_accepted`, and `unsupported_custom_vtimezone_is_controlled_error`.
-
-- [ ] **Step 8: Run timezone/all-day tests**
-
-Run: `cd src-tauri && cargo test calendar::ics::parse::tests::time`
-Expected: FAIL.
-
-- [ ] **Step 9: Implement timezone/all-day mapping**
-
-Validate `TZID` with `chrono-tz` and preserve original raw values. If a custom `VTIMEZONE` supplies a non-IANA `TZID`, return `ParseError::UnsupportedTimezone`; do not parse or approximate its rules. Floating times store `OriginalDateTimeKind::Floating` with no timezone ID; engine/reminder code recomputes their normalized instant from the current local timezone.
-
-- [ ] **Step 10: Run full parser suite**
-
-Run: `cd src-tauri && cargo test calendar::ics::parse`
-Expected: PASS.
-
-- [ ] **Step 11: Update docs and commit**
-
-Record parser dependency and fixture coverage in `docs/DECISIONS.md` and `docs/PRIVACY.md`.
-
-```bash
-git add src-tauri/Cargo.toml src-tauri/src/calendar/ics docs/DECISIONS.md docs/PRIVACY.md
-git commit -m "feat(calendar): add RFC 5545 ICS parser"
-```
-
----
-
-## Task 7: ICS fetch, sync, and Phase 6C acceptance
-
-**Files:**
-- Create: `src-tauri/src/calendar/ics/fetch.rs`
 - Create: `src-tauri/src/calendar/ics/import.rs`
-- Modify: `src-tauri/src/calendar/adapters/ics.rs`
-- Modify: `src-tauri/src/calendar/mod.rs`
-- Modify: `src-tauri/src/lib.rs`
-- Create: `src-tauri/tests/calendar_ics.rs`
-- Create: `src-tauri/tests/calendar_local_import.rs`
-- Modify: `src/services/tauriCalendarService.ts`, `src/components/CalendarConnect.tsx`, `src/components/SettingsView.tsx` (import button/wiring only)
-- Test: `src/services/tauriCalendarService.test.ts`, `src/components/CalendarConnect.test.tsx`
-- Modify: `src-tauri/Cargo.toml`, `docs/DECISIONS.md`, `docs/PRIVACY.md`, `docs/PROGRESS.md`
+- Create fixtures: `src-tauri/src/calendar/ics/fixtures/timed.ics`, `all_day.ics`, `floating.ics`, `weekly.ics`, `monthly.ics`, `cancelled.ics`, `dst_europe_berlin.ics`, `unsupported_vtimezone.ics`
+- Modify: `src-tauri/src/calendar/mod.rs`, `src-tauri/src/calendar/state.rs`, `src-tauri/src/lib.rs`
+- Modify: `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`
+- Modify: `src/components/CalendarConnect.tsx`, `src/components/SettingsView.tsx`, `src/services/tauriCalendarService.ts`
+- Test: `src-tauri/tests/calendar_local_import.rs`, `src/services/tauriCalendarService.test.ts`, `src/components/CalendarConnect.test.tsx`
+- Modify: `docs/DECISIONS.md`, `docs/PRIVACY.md`, `docs/PROGRESS.md`
 
 **Dependency gate:**
-- Add `reqwest` with a rustls TLS backend and `default-features = false`, with one-line justification: direct HTTPS feed fetching from Rust while the webview CSP stays closed. Enable only timeout/redirect/body-streaming features; do not enable automatic decompression. Provide a `reqwest::dns::Resolve` adapter over the validated IP set from Task 5.
-- Add `tauri-plugin-dialog` (Rust side) with one-line justification: native OS file picker for local `.ics` import without giving the webview filesystem access. No frontend dialog plugin or capability change is needed if the picker is opened inside the Rust command.
+- Add exactly `icalendar = { version = "=0.17.17", default-features = false, features = ["parser", "recurrence", "chrono-tz"] }` with the one-line justification: maintained RFC 5545 parser whose recurrence support covers bounded RRULE/RDATE/EXDATE expansion without hand-rolled recurrence code.
+- Add `tauri-plugin-dialog` on the Rust side with the one-line justification: native OS file picker for user-selected local `.ics` files without giving the webview filesystem access. No frontend dialog capability change.
+- Do not add `reqwest`, `url`, Credential Manager crates, or `rrule2`.
 
 **Interfaces:**
-- Consumes: `validate_ics_url`, `SecretStore`, `parse_ics`, `CalendarStore`, `CalendarEngine`.
+- Consumes: `CalendarStore`, `CalendarCache`, `CalendarEngine`, `CalendarSnapshot`, `StoredCalendarEvent` from Tasks 1-3.
 - Produces:
-  - `calendar_add_ics_source(input: IcsSourceInput) -> Result<CalendarSnapshot, String>`
-  - `calendar_remove_account(id: String) -> Result<CalendarSnapshot, String>`
-  - `calendar_refresh(account_id: Option<String>) -> Result<CalendarSnapshot, String>` — ICS-aware
-  - `calendar_import_local_ics() -> Result<CalendarSnapshot, String>` — opens native picker, then calls the pure importer
-  - `calendar_remove_local_import(calendar_id: String) -> Result<CalendarSnapshot, String>` — removes one imported calendar under the `local` account only
-  - `IcsFetcher::fetch(url: &ValidatedIcsUrl, validator: Option<&Validator>, resolver: impl Resolve) -> Result<FetchedIcs, FetchError>`
-  - `import_local_ics_file(path: &Path, bytes: &[u8], config_dir: &Path) -> Result<CalendarSnapshot, ImportError>` — pure, no network/secret store; allocates a new `ics-import-<counter>` calendar and `file-import-<counter>` source ID
-  - Frontend: `calendarService.importLocalIcs(): Promise<void>` and `calendarService.removeLocalImport(calendarId: string): Promise<void>`
+  - `const IMPORT_HORIZON_DAYS: i64 = 365`
+  - `parse_ics(bytes: &[u8], now_ms: i64, horizon_days: i64) -> Result<ParsedIcs, ParseError>`
+  - `ParsedIcs { events: Vec<StoredCalendarEvent>, tombstones: Vec<String>, calendar_name: Option<String> }`
+  - `ParseError::UnsupportedTimezone { tzid_hint: Option<String> }`
+  - `import_local_ics_file(path: &Path, bytes: &[u8], cache: &CalendarCache) -> Result<CalendarCache, ImportError>`
+  - `remove_local_import(cache: &CalendarCache, calendar_id: &str) -> Result<CalendarCache, ImportError>`
+  - `calendar_import_local_ics() -> Result<CalendarSnapshot, String>` — opens native picker; returns unchanged snapshot on cancel
+  - `calendar_remove_local_import(calendar_id: String) -> Result<CalendarSnapshot, String>`
+  - Frontend: `calendarService.importLocalIcs(): Promise<void>`, `calendarService.removeLocalImport(calendarId: string): Promise<void>`
 
-- [ ] **Step 1: Write failing fetch security tests**
+**Architecture decisions:**
+- Imported calendars live under the built-in `local` account in existing `cache.json`; only generated calendar/source IDs and generic labels are persisted. The selected file path is never stored.
+- Use the existing `cache.next_local_id` counter for `ics-import-<n>` calendar IDs and `file-import-<n>` source IDs, incrementing it on every import. This preserves Task 1/Task 2 storage shapes and never reuses an ID after removal.
+- Parse IANA `TZID`s with `chrono-tz`; preserve raw values. Floating times remain floating and are recomputed by the engine with the caller's `tz_id`. Custom/non-IANA `VTIMEZONE` definitions return `ParseError::UnsupportedTimezone` instead of being approximated.
+- Expansion is bounded by `IMPORT_HORIZON_DAYS` from `now_ms`. Use `icalendar` recurrence support only; never `all_unchecked()`.
+- Import is file-only: no URL input, no network call, no Credential Manager, and no source path in settings/cache/logs.
+- On parse failure, return `ImportError` without modifying the previous cache; the command surfaces a non-sensitive message through `CalendarRuntimeError`.
 
-Add tests with a fake resolver/HTTP server: `rejects_redirect_to_private_host`, `stops_after_three_redirects`, `rejects_body_over_five_mib`, `applies_total_timeout`, `sends_conditional_headers_from_validator`, `accepts_304_as_unchanged`, `client_uses_pinned_addresses_without_second_resolution`, `tls_verification_remains_enabled`, `rejects_compressed_body`, and `error_log_contains_no_url`.
+- [ ] **Step 1: Write failing parser tests**
 
-- [ ] **Step 2: Run fetch tests**
+Add inline tests in `parse.rs`: `weekly_rule_expands_within_horizon`, `monthly_rule_expands_within_horizon`, `weekly_rule_preserves_series_id`, `rdate_adds_instance`, `exdate_removes_instance`, `recurrence_id_exception_overrides_instance`, `status_cancelled_standalone_produces_tombstone`, `status_cancelled_exception_suppresses_one_occurrence`, `europe_berlin_dst_keeps_wall_time`, `utc_event_preserves_z_raw_value`, `floating_time_preserves_raw_value`, `floating_time_recomputed_by_engine`, `all_day_uses_exclusive_end_date`, `iana_vtimezone_definition_is_accepted`, and `unsupported_custom_vtimezone_is_controlled_error`. Run `cd src-tauri && cargo test calendar::ics::parse`; expected FAIL.
 
-Run: `cd src-tauri && cargo test calendar::ics::fetch`
-Expected: FAIL because `IcsFetcher` does not exist.
+- [ ] **Step 2: Implement `parse_ics`**
 
-- [ ] **Step 3: Implement `IcsFetcher`**
+Map `VEVENT` fields to the Task 1 canonical model. Keep master/exception grouping by UID, apply RDATE/EXDATE and cancellation explicitly, and preserve raw date/time identity for engine recomputation.
 
-Build a `reqwest::dns::Resolve` adapter from `ValidatedIcsUrl.addresses`; it must return only those addresses and never call the system resolver. Bind redirects to a policy that revalidates every target with `validate_ics_redirect` and switches to a resolver pinned to the new address set. Keep TLS hostname verification enabled. Read body chunks, reject non-identity encodings, and stop above 5 MiB. Treat timeout/size/policy failures as per-account runtime errors; never persist transient errors.
+- [ ] **Step 3: Write failing local import tests**
 
-- [ ] **Step 4: Write failing ICS sync tests**
+In `src-tauri/tests/calendar_local_import.rs`, add: `rejects_non_ics_extension`, `rejects_missing_ics_extension`, `rejects_oversized_file`, `import_creates_unique_ics_import_calendar`, `multiple_imports_do_not_overwrite_each_other`, `remove_one_import_preserves_other_imports`, `parse_error_preserves_previous_import`, `import_survives_restart`, `import_does_not_use_network_or_secret_store`, and `cancelled_imported_event_is_not_shown`. Run `cd src-tauri && cargo test --test calendar_local_import`; expected FAIL.
 
-Add tests: `first_sync_populates_events_and_validator`, `second_sync_with_etag_304_is_noop`, `replaced_feed_removes_missing_events`, `cancelled_event_becomes_tombstone`, and `one_failed_feed_does_not_clear_other_accounts`.
+- [ ] **Step 4: Implement pure importer and commands**
 
-- [ ] **Step 5: Run ICS sync tests**
+Create `import.rs` with the interfaces above. Validate extension and 5 MiB cap before reading; call `parse_ics`; allocate unique IDs from `next_local_id`; add the calendar to local account metadata; save cache and settings through Rust helpers. Wire the two commands as thin wrappers around the native picker and importer.
 
-Run: `cd src-tauri && cargo test calendar::ics::sync`
-Expected: FAIL.
+- [ ] **Step 5: Write failing frontend import tests**
 
-- [ ] **Step 6: Implement ICS adapter sync**
+Add `tauriCalendarService.test.ts` cases for import/remove invocation and `CalendarConnect.test.tsx` cases for import action, one Remove control per imported calendar, visible import errors, no URL field, and no provider-specific wording. Run `pnpm test CalendarConnect`; expected FAIL.
 
-Store the URL secret via `SecretStore`; persist only `source_ref`, validator, parsed events, and tombstones. Merge by canonical ID. Per-account/calendar errors live in `CalendarAccountState`, not settings.
+- [ ] **Step 6: Wire frontend import UI**
 
-- [ ] **Step 7: Write local ICS import tests**
+Add the service methods and compact import/remove controls using existing CalendarConnect/Settings styling. Re-render from `calendar-changed` snapshots. Do not add a URL input or provider setup flow.
 
-In `src-tauri/tests/calendar_local_import.rs`, add `rejects_non_ics_extension`, `rejects_missing_ics_extension`, `rejects_oversized_file`, `import_creates_unique_ics_import_calendar`, `multiple_imports_do_not_overwrite_each_other`, `remove_one_import_preserves_other_imports`, `parse_error_preserves_previous_import`, `import_survives_restart`, `import_does_not_use_network_or_secret_store`, and `cancelled_imported_event_is_not_shown`. Assert each import has a distinct `calendar_id`/`source_id`, the source path is not persisted in settings or cache, and removal deletes only the selected calendar's events and metadata.
+- [ ] **Step 7: Run full verification**
 
-- [ ] **Step 8: Run local import tests**
+Run: `cd src-tauri && cargo test && cargo check`, then `pnpm test && pnpm exec tsc --noEmit && pnpm build`. Expected: PASS, with only the two pre-existing `src/notes.rs` warnings.
 
-Run: `cd src-tauri && cargo test --test calendar_local_import`
-Expected: FAIL because `import_local_ics_file` does not exist.
+- [ ] **Step 8: Manual acceptance**
 
-- [ ] **Step 9: Implement local ICS importer and command**
+Run `pnpm tauri dev`; import two local `.ics` files, confirm both appear with distinct IDs, no network or credential prompt occurs, removing one leaves the other intact, both survive restart, and cancelled/imported exceptions display correctly.
 
-Implement `import_local_ics_file` in `calendar/ics/import.rs`: validate extension, check metadata size, read with a 5 MiB cap, call `parse_ics`, allocate a new `ics-import-<counter>` calendar and `file-import-<counter>` source ID from the cache counter, and add that calendar under the built-in `local` account. Never overwrite an earlier import. No URL policy, no network client, no Credential Manager, and no source path persistence. On parse failure, preserve all previous imported calendars and expose `CalendarRuntimeError`. Implement `calendar_import_local_ics()` as a thin Rust-side native file picker that returns the unchanged snapshot on cancel, and `calendar_remove_local_import(calendar_id)` to remove exactly one imported calendar.
-
-- [ ] **Step 10: Write failing frontend import tests**
-
-Add `calendarService.importLocalIcs` and `calendarService.removeLocalImport` coverage in `src/services/tauriCalendarService.test.ts` and a button/state test in `src/components/CalendarConnect.test.tsx` asserting the import action calls the service, lists each imported calendar with its own Remove action, shows import errors, and does not expose a URL field.
-
-- [ ] **Step 11: Implement frontend import wiring**
-
-Add `calendarService.importLocalIcs()` using `invoke("calendar_import_local_ics")` and `calendarService.removeLocalImport(calendarId)` using `invoke("calendar_remove_local_import")`, both with the existing snapshot/stale-payload pattern. Add a compact "Import .ics file" action and one Remove control per imported calendar using existing CalendarConnect/Settings styling. No provider-specific wording, no network URL input.
-
-- [ ] **Step 12: Write command acceptance tests**
-
-In `src-tauri/tests/calendar_ics.rs`, add `phase6c_add_ics_source_persists_restart_safe_state`, `phase6c_refresh_updates_snapshot`, `phase6c_remove_account_deletes_secret_and_cache`, `phase6c_settings_never_contains_status_or_error`, `phase6c_local_import_command_uses_pure_importer`, and `phase6c_remove_one_local_import_preserves_others`.
-
-- [ ] **Step 13: Run command acceptance tests**
-
-Run: `cd src-tauri && cargo test --test calendar_ics`
-Expected: FAIL until commands are wired.
-
-- [ ] **Step 14: Wire commands and scheduler**
-
-Register all new commands in `lib.rs`, including `calendar_import_local_ics` and `calendar_remove_local_import`. Schedule ICS feed refresh on startup, manual refresh, and a conservative interval with backoff. Local imports are never scheduled or refreshed. Emit `calendar-changed` after successful sync/import/removal.
-
-- [ ] **Step 15: Run full Rust verification**
-
-Run: `cd src-tauri && cargo test && cargo check`
-Expected: PASS.
-
-- [ ] **Step 16: Run frontend verification**
-
-Run: `pnpm test && pnpm exec tsc --noEmit && pnpm build`
-Expected: PASS.
-
-- [ ] **Step 17: Manual acceptance**
-
-Run: `pnpm tauri dev`; add a test HTTPS ICS feed, confirm events appear, refresh conditionally, survive restart, and that logs never contain the feed URL. Separately import two local `.ics` files, confirm both appear with distinct IDs, no network/credential prompt occurs, removing one leaves the other intact, and both survive restart.
-
-- [ ] **Step 18: Mark Phase 6C complete and commit**
+- [ ] **Step 9: Mark Phase 6 local v1 complete and commit**
 
 ```bash
 git add src-tauri src docs/DECISIONS.md docs/PRIVACY.md docs/PROGRESS.md
-git commit -m "feat(calendar): add secure ICS sources and sync"
+git commit -m "feat(calendar): add local ics import and finish calendar v1"
 ```
 
-**Phase 6C acceptance criteria:** HTTPS-only ICS feeds with validated-IP connection pinning, native local `.ics` import with no network or Credential Manager, unique calendar/source IDs per import with independent removal, secure redirects/body caps/timeouts/private-host protection, recurrence/timezone/all-day/VTIMEZONE fixtures pass, unsupported custom timezones fail visibly, secrets not logged, per-account failures isolated.
+**Phase 6C-lite acceptance criteria:** local `.ics` import uses only a user-selected file, enforces extension and 5 MiB limits, parses bounded recurrence/all-day/floating/timezone fixtures, rejects unsupported custom timezones visibly, assigns unique calendar/source IDs without overwriting earlier imports, removes only the selected import, preserves prior imports on parse failure, survives restart, performs no network or secret-store access, and does not persist the source path.
 
 ---
 
 # Deferred work — not part of this implementation run
 
-Google and Microsoft OAuth adapters remain deferred until the OAuth client decision is made. Their design is fixed by the revised architecture:
-
-- Adapter interface does not change.
-- React UI does not change.
-- Credential Manager abstraction is already present from Task 5.
-- Google uses sync tokens; Microsoft Graph uses `calendarView/delta`.
-- Initial scopes must be read-only unless the owner explicitly approves provider writes.
-- No adapter may be added before its outbound requests and secret targets are inventoried in `docs/PRIVACY.md`.
-
-# Self-review checklist result
-
-- Spec coverage: all seven requested corrections are reflected in the architecture, tasks, tests, and review workflow.
-- Verified dependency detail: `icalendar` 0.17.17 feature list and API coverage are documented; recurrence-set reconciliation and cancellation are explicit Float responsibilities.
-- Security coverage: DNS rebinding is prevented by validated-IP pinning; TLS verification and redirect revalidation are preserved.
-- Recovery coverage: `local.json` and `cache.json` corruption is handled independently; original bytes are preserved/quarantined, both errors surface when both files are corrupt, and writes are blocked only for the affected file.
-- Time coverage: floating times use current local timezone; reminder dedup is explicitly in-memory only; unsupported VTIMEZONE definitions fail visibly.
-- Local import coverage: native picker, 5 MiB cap, no network, no secret store, unique IDs per import, no overwrite, and independent removal are implemented and tested.
-- Review workflow: one primary implementer, fresh reviewer per task, findings resolved before proceeding, no parallel shared-state edits.
-- Type consistency: `CalendarAccountMeta`, `CalendarAccountState`, `CalendarRuntimeError`, `StoredCalendarEvent`, `CalendarEventView`, and command names are used consistently.
-- Dependency discipline: dependencies are introduced only in explicit gated tasks with `docs/DECISIONS.md` updates.
-- UI scope: no month grid, no provider-specific UI outside connect/settings, no unrelated refactor.
+- **Remote ICS URL feeds:** HTTPS URL input, `validate_ics_url`, `ResolveHosts`, DNS pinning, redirect revalidation, `reqwest`, ETag/validator conditional requests, body/timeout policies, and per-account remote sync state.
+- **Credential storage:** `SecretStore`, Windows Credential Manager, `source_ref` secrets, and all secret-target inventory work.
+- **OAuth providers:** Google and Microsoft adapters, OAuth clients, scopes, sync tokens, and Graph delta. Adapter and UI boundaries must remain ready for them, but nothing is registered or imported now.
+- **Advanced calendar coverage:** large fixture matrices, custom `VTIMEZONE` rule parsing/approximation, month grid UI, provider-specific setup screens, automatic update checks, and optimization/resource-management systems without a demonstrated need.
+- **No Task 1 redo:** commit `78da69a` stays as accepted. Any future change to the canonical model must identify a concrete defect and be reviewed separately.
