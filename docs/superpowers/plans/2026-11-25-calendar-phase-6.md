@@ -37,6 +37,14 @@
 - Essential safeguards stay: no silent data loss, reliable local persistence, stable event IDs, correct event selection, basic reminder lifecycle, safe imported files, and caller-supplied timezone recomputation.
 - Deferred: remote ICS fetching, DNS pinning, redirect revalidation, Credential Manager/secret store, `reqwest`, ETag/validator sync, Google/Microsoft OAuth, and advanced optimization or resource-management systems.
 
+## Scope clarifications (owner-approved 2026-11-27)
+
+- **Reminder scheduler:** keep one simple 30-second thread, but preserve startup firing within five minutes, sleep/wake recomputation, rescheduled/cancelled event invalidation, timezone-identity invalidation, overlap selection by soonest start, and in-memory-only deduplication that does not survive restart.
+- **Timezone:** React supplies `Intl.DateTimeFormat().resolvedOptions().timeZone` as `tzId` through `calendar_get_state`; Rust stores it in `CalendarState`, rebuilds the engine when it changes, and falls back to UTC for recomputation if the value is missing or invalid. Stored raw values are never mutated.
+- **Meeting links:** `calendar_open_url` accepts only `https://` URLs, validates them in Rust, and opens them only after an explicit user action. Non-Windows builds return an unsupported error rather than attempting OS-specific launch code.
+- **ICS import:** the native picker runs inside the Rust command so the Float panel remains open. A failed import returns an error without mutating the previous cache, so existing imported calendars cannot be overwritten or removed.
+- **Parser support:** implement only the agreed fixture cases and common calendar use cases. Unsupported formats, recurrence constructs, or timezone definitions must return a controlled error rather than producing incorrect events.
+
 ## Verified baseline for the first four safeguards
 
 Verified directly on 2026-11-26 at clean HEAD `498f0a4`; no implementation report was trusted without code and test evidence.
@@ -526,11 +534,12 @@ git commit -m "feat(calendar): add local store, engine, and reminders"
   - Internal: one `Arc<Mutex<CalendarState>>` holding `cache`, `accounts`, `engine`, `reminder_state`, `config_dir`, and `tz_id`.
 
 **Architecture decisions:**
-- `calendar_get_state(tz_id)` is the timezone entry point. The React service supplies `Intl.DateTimeFormat().resolvedOptions().timeZone`; the state stores it and rebuilds the engine when it changes. No `iana-time-zone` dependency.
+- `calendar_get_state(tz_id)` is the timezone entry point. The React service supplies `Intl.DateTimeFormat().resolvedOptions().timeZone`; the state stores it and rebuilds the engine when it changes. No `iana-time-zone` dependency. Missing or invalid `tz_id` uses UTC for recomputation and leaves stored raw values unchanged.
 - All mutations use dedicated Rust load-modify-save helpers. TypeScript never writes `settings.json` or the calendar cache directly.
-- One 30-second reminder thread evaluates the current engine snapshot. A clock jump larger than five minutes or a timezone identity change is handled by `ReminderState`; sleep/wake needs no separate OS hook because the next tick recomputes.
+- One 30-second reminder thread evaluates the current engine snapshot. It preserves Task 2 behaviour: startup firing within five minutes, sleep/wake recomputation, no late firing after an event has started, clock-jump invalidation, timezone-identity invalidation, reschedule and cancellation invalidation, in-memory-only deduplication, and overlap selection by soonest start.
 - Emit `calendar-changed` after every successful mutation and `calendar-reminder` with the first candidate only. An empty evaluation clears the compact-bar reminder state on the frontend.
 - Storage errors are copied into every `CalendarSnapshot`; writes remain blocked only for the corresponding corrupt file.
+- `calendar_open_url` is the only meeting-link launch path. It accepts only `https://` URLs, validates them in Rust, and launches only after an explicit user action. Non-Windows builds return an unsupported error.
 
 - [ ] **Step 1: Write failing command acceptance tests**
 
@@ -713,7 +722,9 @@ git commit -m "feat(calendar): wire local calendar UI"
 - Parse IANA `TZID`s with `chrono-tz`; preserve raw values. Floating times remain floating and are recomputed by the engine with the caller's `tz_id`. Custom/non-IANA `VTIMEZONE` definitions return `ParseError::UnsupportedTimezone` instead of being approximated.
 - Expansion is bounded by `IMPORT_HORIZON_DAYS` from `now_ms`. Use `icalendar` recurrence support only; never `all_unchecked()`.
 - Import is file-only: no URL input, no network call, no Credential Manager, and no source path in settings/cache/logs.
-- On parse failure, return `ImportError` without modifying the previous cache; the command surfaces a non-sensitive message through `CalendarRuntimeError`.
+- The native file picker runs inside the Rust command, so the Float panel remains open while the user chooses a file.
+- Import is atomic from the cache perspective: on validation or parse failure, return `ImportError` without mutating the previous cache, so failed imports cannot overwrite or remove existing imported calendars.
+- Unsupported formats, recurrence constructs, or timezone definitions must return a controlled error rather than producing incorrect events.
 
 - [ ] **Step 1: Write failing parser tests**
 
