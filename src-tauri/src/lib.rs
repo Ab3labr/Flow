@@ -42,7 +42,16 @@ pub fn run() {
       notes::notes_folder_path,
       notes::notes_reveal,
       hotkeys_status,
-      fullscreen_active
+      fullscreen_active,
+       calendar::state::calendar_get_state,
+       calendar::state::calendar_add_event,
+       calendar::state::calendar_update_event,
+       calendar::state::calendar_delete_event,
+       calendar::state::calendar_set_account_visible,
+       calendar::state::calendar_set_calendar_visible,
+       calendar::state::calendar_refresh,
+       calendar::state::calendar_open_url,
+       calendar::state::calendar_changes
     ])
     .plugin(tauri_plugin_notification::init())
     .setup(|app| {
@@ -175,6 +184,15 @@ pub fn run() {
       // Mic/camera starts come only from HKCU usage timestamps; startup is a
       // silent baseline and no audio/video device is ever opened.
       privacy_indicator::start(app.handle().clone());
+
+       // Phase 6A: calendar state + reminder thread.
+       let calendar_config_dir = app.path().app_config_dir().expect("Failed to get config dir");
+       let calendar_state = calendar::state::CalendarState::new(calendar_config_dir)
+         .expect("Failed to init calendar state");
+       calendar::state::set_app_handle(app.handle().clone());
+       let calendar_state = std::sync::Arc::new(std::sync::Mutex::new(calendar_state));
+       app.manage(calendar_state.clone());
+       calendar::state::start_reminder_thread(app.handle().clone(), calendar_state);
 
       // Rebindable global hotkeys are registered on the keyboard-hook message
       // thread below. They call the media/state code paths in Rust directly

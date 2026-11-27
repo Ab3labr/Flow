@@ -176,7 +176,7 @@ not started / in progress / done / blocked
 - [x] Local event create/edit/delete, deterministic sorting, next-event
       selection, restart reload
 - [x] Reminder evaluation tests
-- [ ] Tauri calendar commands + Phase 6A acceptance pass
+- [x] Tauri calendar commands + Phase 6A acceptance pass
 
 ### Phase 7 — Capture
 - [ ] Snip via `ms-screenclip:` URI
