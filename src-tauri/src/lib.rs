@@ -187,9 +187,25 @@ pub fn run() {
 
        // Phase 6A: calendar state + reminder thread.
        let calendar_config_dir = app.path().app_config_dir().expect("Failed to get config dir");
-       let calendar_state = calendar::state::CalendarState::new(calendar_config_dir)
+       let mut calendar_state = calendar::state::CalendarState::new(calendar_config_dir)
          .expect("Failed to init calendar state");
-       calendar::state::set_app_handle(app.handle().clone());
+
+       let event_app = app.handle().clone();
+       let event_emitter: calendar::state::CalendarEventEmitter =
+         std::sync::Arc::new(move |name: &str, payload: serde_json::Value| {
+           let _ = tauri::Emitter::emit(&event_app, name, payload);
+         });
+       calendar_state.set_event_emitter(event_emitter);
+
+       let settings_app = app.handle().clone();
+       calendar_state.set_accounts_saver(std::sync::Arc::new(
+         move |accounts: &[calendar::model::CalendarAccountMeta]| {
+           let mut settings = settings::load_or_default(&settings_app);
+           settings.calendar_accounts = accounts.to_vec();
+           settings::save_settings(&settings_app, &settings)
+         },
+       ));
+
        let calendar_state = std::sync::Arc::new(std::sync::Mutex::new(calendar_state));
        app.manage(calendar_state.clone());
        calendar::state::start_reminder_thread(app.handle().clone(), calendar_state);

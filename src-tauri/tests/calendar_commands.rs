@@ -8,6 +8,7 @@ use float_lib::calendar::state::CalendarState;
 use float_lib::calendar::store::CalendarStore;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -43,7 +44,7 @@ fn draft(title: &str, start_ms: i64) -> LocalEventDraft {
 }
 
 fn utc_ms(day: u32, hour: u32, minute: u32) -> i64 {
-    use chrono::{NaiveDate, Utc};
+    use chrono::NaiveDate;
     NaiveDate::from_ymd_opt(2026, 11, day)
         .unwrap()
         .and_hms_opt(hour, minute, 0)
@@ -93,6 +94,39 @@ fn phase6a_create_edit_delete_persists() {
         .unwrap();
     let final_state = CalendarState::new(dir.clone()).unwrap();
     assert!(final_state.snapshot().events.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase6a_mutation_emits_changed_and_reminder_to_event_sink() {
+    let dir = temp_dir("emit");
+    let mut state = CalendarState::new(dir.clone()).unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let events = captured.clone();
+    state.set_event_emitter(Arc::new(move |name: &str, payload: serde_json::Value| {
+        events.lock().unwrap().push((name.to_string(), payload));
+    }));
+
+    let start = now_ms() + 120_000;
+    state
+        .mutate_local(|adapter, _| adapter.create(draft("Standup", start)).map(|_| ()))
+        .unwrap();
+
+    let captured = captured.lock().unwrap();
+    let changed = captured
+        .iter()
+        .find(|(name, _)| name == "calendar-changed")
+        .expect("calendar-changed event was not emitted");
+    assert_eq!(changed.1["events"][0]["title"], "Standup");
+
+    let reminder = captured
+        .iter()
+        .find(|(name, _)| name == "calendar-reminder")
+        .expect("calendar-reminder event was not emitted");
+    assert_eq!(reminder.1["eventId"], "local-event-1");
+    assert_eq!(reminder.1["activityId"], "meeting");
 
     let _ = fs::remove_dir_all(&dir);
 }

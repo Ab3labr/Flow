@@ -6,8 +6,13 @@ use crate::calendar::store::{CalendarCache, CalendarStore};
 use crate::settings::AppSettings;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
+
+pub type CalendarEventEmitter = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+pub type CalendarAccountsSaver =
+    Arc<dyn Fn(&[CalendarAccountMeta]) -> Result<(), String> + Send + Sync>;
 
 pub struct CalendarState {
     pub config_dir: PathBuf,
@@ -17,15 +22,8 @@ pub struct CalendarState {
     pub engine: CalendarEngine,
     pub reminder_state: ReminderState,
     pub last_changed_ids: Vec<String>,
-}
-
-static APP_HANDLE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
-
-pub fn set_app_handle(handle: AppHandle) {
-    let ptr = Box::into_raw(Box::new(handle)) as usize;
-    if let Ok(mut guard) = APP_HANDLE.lock() {
-        *guard = ptr;
-    }
+    event_emitter: Option<CalendarEventEmitter>,
+    accounts_saver: Option<CalendarAccountsSaver>,
 }
 
 
@@ -41,6 +39,8 @@ impl CalendarState {
             engine: CalendarEngine::new(cache, accounts, "UTC"),
             reminder_state: ReminderState::new(),
             last_changed_ids: Vec::new(),
+            event_emitter: None,
+            accounts_saver: None,
         };
         state.rebuild_engine();
         Ok(state)
@@ -57,6 +57,14 @@ impl CalendarState {
 
     pub fn rebuild_engine(&mut self) {
         self.engine = CalendarEngine::new(self.cache.clone(), self.accounts.clone(), &self.tz_id);
+    }
+
+    pub fn set_event_emitter(&mut self, emitter: CalendarEventEmitter) {
+        self.event_emitter = Some(emitter);
+    }
+
+    pub fn set_accounts_saver(&mut self, saver: CalendarAccountsSaver) {
+        self.accounts_saver = Some(saver);
     }
 
     pub fn set_timezone(&mut self, tz_id: String) {
@@ -80,7 +88,6 @@ impl CalendarState {
     where
         F: FnOnce(&mut LocalAdapter, &mut CalendarCache) -> Result<(), CalendarError>,
     {
-        eprintln!("mutate_local entered");
         let mut working_cache = self.cache.clone();
         let mut adapter = LocalAdapter::new(self.config_dir.clone(), working_cache.clone());
         f(&mut adapter, &mut working_cache).map_err(Self::err_to_string)?;
@@ -103,7 +110,7 @@ impl CalendarState {
                 account.visible = visible;
             }
         }
-        save_accounts(&self.config_dir, &self.accounts)?;
+        save_accounts(&self.config_dir, &self.accounts, self.accounts_saver.as_ref())?;
         self.rebuild_engine();
         let snap = self.snapshot();
         self.record_changed(&snap);
@@ -126,7 +133,7 @@ impl CalendarState {
                 account.calendar_visibility.insert(calendar_id.to_string(), visible);
             }
         }
-        save_accounts(&self.config_dir, &self.accounts)?;
+        save_accounts(&self.config_dir, &self.accounts, self.accounts_saver.as_ref())?;
         self.rebuild_engine();
         let snap = self.snapshot();
         self.record_changed(&snap);
@@ -161,11 +168,19 @@ impl CalendarState {
     }
 
     pub fn emit_changed(&self, snap: &CalendarSnapshot) {
-        let _ = snap;
+        if let Some(emit) = &self.event_emitter {
+            if let Ok(payload) = serde_json::to_value(snap) {
+                emit("calendar-changed", payload);
+            }
+        }
     }
 
     pub fn emit_reminder(&self, candidate: Option<ReminderCandidate>) {
-        let _ = candidate;
+        if let Some(emit) = &self.event_emitter {
+            if let Ok(payload) = serde_json::to_value(candidate) {
+                emit("calendar-reminder", payload);
+            }
+        }
     }
 }
 
@@ -300,7 +315,14 @@ fn load_accounts(config_dir: &Path) -> Vec<CalendarAccountMeta> {
     settings.calendar_accounts
 }
 
-fn save_accounts(config_dir: &Path, accounts: &[CalendarAccountMeta]) -> Result<(), String> {
+fn save_accounts(
+    config_dir: &Path,
+    accounts: &[CalendarAccountMeta],
+    accounts_saver: Option<&CalendarAccountsSaver>,
+) -> Result<(), String> {
+    if let Some(save) = accounts_saver {
+        return save(accounts);
+    }
     let path = config_dir.join("settings.json");
     let mut settings: AppSettings = fs::read_to_string(&path)
         .ok()
@@ -315,11 +337,16 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     let parent = path.parent().ok_or_else(|| "Missing directory".to_string())?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("settings.json");
-    let temp = parent.join(format!(".{name}.tmp"));
-    fs::write(&temp, content).map_err(|e| e.to_string())?;
-    fs::rename(&temp, path).map_err(|e| {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), sequence));
+    if let Err(error) = fs::write(&temp, content) {
         let _ = fs::remove_file(&temp);
-        e.to_string()
-    })?;
+        return Err(error.to_string());
+    }
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error.to_string());
+    }
     Ok(())
 }
