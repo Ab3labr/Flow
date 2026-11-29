@@ -229,12 +229,44 @@ export type CalendarRuntimeError = {
   quarantineFileName: string | null;
 };
 
-/** Snapshot DTO matching Rust; command/event wiring lands in a later task. */
+/** Snapshot DTO matching Rust. Rust does not include a version or timestamp. */
 export type CalendarSnapshot = {
   accounts: CalendarAccountState[];
   events: CalendarEventView[];
   nextEvent: CalendarEventView | null;
   storageErrors: CalendarRuntimeError[];
+};
+
+/** Rust `LocalEventDraft` for local create/update commands. */
+export type LocalEventDraft = {
+  title: string;
+  startMs: number;
+  endMs: number;
+  allDay?: boolean;
+  description?: string | null;
+  location?: string | null;
+};
+
+/** Rust `ReminderCandidate`; `null` clears the compact-bar reminder. */
+export type CalendarReminder = {
+  eventId: string;
+  title: string;
+  startsAt: number;
+  activityId: string;
+};
+
+/** React-facing calendar contract shared by mock and Tauri implementations. */
+export type CalendarService = {
+  getState(): Promise<CalendarSnapshot>;
+  subscribe(listener: (snapshot: CalendarSnapshot) => void): () => void;
+  subscribeReminder(listener: (reminder: CalendarReminder | null) => void): () => void;
+  refresh(): Promise<void>;
+  addEvent(draft: LocalEventDraft): Promise<void>;
+  updateEvent(id: string, draft: LocalEventDraft): Promise<void>;
+  deleteEvent(id: string): Promise<void>;
+  setAccountVisible(id: string, visible: boolean): Promise<void>;
+  setCalendarVisible(accountId: string, calendarId: string, visible: boolean): Promise<void>;
+  join(url: string): Promise<void>;
 };
 
 export type Note = {
