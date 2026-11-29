@@ -1,9 +1,7 @@
 import { isMockMode } from "./env";
+import { createMockCalendarReadService } from "./mockCalendarReadService";
 import * as mock from "./mockServices";
-import {
-  calendarService as tauriCalendarService,
-  selectCalendarReadService,
-} from "./tauriCalendarService";
+import { calendarService as tauriCalendarService } from "./tauriCalendarService";
 import {
   mediaService as tauriMediaService,
   powerService as tauriPowerService,
@@ -23,12 +21,10 @@ export const privacyService = isMockMode ? mock.privacyService : tauriPrivacySer
 // Legacy UI still calls the mock facade until Phase 6B rewires the components.
 export const calendarService = mock.calendarService;
 
-/** Phase 6A read model; Task 4B switches calendar consumers to this export. */
-export const calendarReadService = selectCalendarReadService(
-  isMockMode,
-  mock.calendarService,
-  tauriCalendarService,
-);
+/** Canonical Calendar read model; mock mode keeps the demo fixtures. */
+export const calendarReadService = isMockMode
+  ? createMockCalendarReadService()
+  : tauriCalendarService;
 export const timerService = isMockMode ? mock.timerService : tauriTimerService;
 export const captureService = mock.captureService;
 export const noteService = isMockMode ? mock.noteService : tauriNotesService;

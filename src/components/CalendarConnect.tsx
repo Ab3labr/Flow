@@ -1,43 +1,62 @@
 import { Check, Eye, EyeOff, RefreshCw, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useState } from "react";
-import { CalendarAccount, CalendarProvider, calendarService } from "../services";
+import {
+  calendarService,
+  type CalendarProvider,
+  type CalendarRuntimeInfo,
+  type CalendarSyncStatus,
+} from "../services";
 import { PressButton } from "./TopBar";
 
 export function CalendarAccountRow({
-  account,
+  accountId,
+  calendar,
+  label,
+  status = "synced",
+  providerIsLocal = false,
   onToggle,
   onDisconnect,
   onReconnect,
 }: {
-  account: CalendarAccount;
+  accountId: string;
+  calendar: CalendarRuntimeInfo;
+  label?: string | null;
+  status?: CalendarSyncStatus;
+  providerIsLocal?: boolean;
   onToggle: () => void;
   onDisconnect: () => void;
   onReconnect: () => void;
 }) {
   return (
-    <div className="rounded-xl bg-[#121212] px-2.5 py-2">
+    <div className="rounded-xl bg-[#121212] px-2.5 py-2" data-account-id={accountId}>
       <div className="flex items-center gap-2">
         <span
           className="h-2.5 w-2.5 shrink-0 rounded-full"
-          style={{ backgroundColor: account.color }}
+          style={{ backgroundColor: calendar.color }}
         />
         <div className="min-w-0 flex-1">
-          <p className="truncate text-[11px] font-medium text-white/80">{account.email}</p>
+          <p className="truncate text-[11px] font-medium text-white/80">
+            {label || calendar.name}
+          </p>
           <p
-            className={`text-[11px] ${account.status === "error" ? "text-[#ff453a]" : "text-white/35"}`}
+            className={`text-[11px] ${status === "error" ? "text-[#ff453a]" : "text-white/35"}`}
           >
-            {account.status === "error"
-              ? `Couldn't sync ${account.name.split(" ")[0]}. Reconnect`
-              : "Synced just now"}
+            {status === "error"
+              ? `Couldn't sync ${calendar.name.split(" ")[0]}. Reconnect`
+              : status === "needsAuth"
+                ? "Needs reconnect"
+                : status === "connecting" || status === "syncing"
+                  ? "Syncing…"
+                  : "Synced just now"}
           </p>
         </div>
         <PressButton
-          aria-label={account.visible ? "Hide calendar" : "Show calendar"}
+          aria-label={calendar.visible ? "Hide calendar" : "Show calendar"}
           onClick={onToggle}
           className="grid h-6 w-6 place-items-center rounded-full text-white/40 hover:bg-white/[0.06] hover:text-white"
         >
-          {account.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+          {calendar.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
         </PressButton>
         <PressButton
           aria-label="Refresh calendar"
@@ -48,14 +67,19 @@ export function CalendarAccountRow({
         </PressButton>
       </div>
       <div className="mt-1 flex justify-end gap-2">
-        {account.status === "error" && (
+        {status === "error" && (
           <button onClick={onReconnect} className="text-[11px] text-white/65 hover:text-white">
             Reconnect
           </button>
         )}
-        <button onClick={onDisconnect} className="text-[11px] text-white/35 hover:text-white/70">
-          Disconnect
-        </button>
+        {!providerIsLocal && (
+          <button
+            onClick={onDisconnect}
+            className="text-[11px] text-white/35 hover:text-white/70"
+          >
+            Disconnect
+          </button>
+        )}
       </div>
     </div>
   );
@@ -66,11 +90,13 @@ export function CalendarConnectSheet({
   accountCount,
   onClose,
   onConnected,
+  realMode = false,
 }: {
   open: boolean;
   accountCount: number;
   onClose: () => void;
   onConnected: (provider: CalendarProvider) => void;
+  realMode?: boolean;
 }) {
   const [provider, setProvider] = useState<CalendarProvider | null>(null);
   const [step, setStep] = useState<"providers" | "signin" | "connecting" | "connected">(
@@ -113,78 +139,98 @@ export function CalendarConnectSheet({
             </PressButton>
           </div>
 
-          {step === "providers" && (
-            <div className="mt-1 space-y-0.5">
-              {calendarService.getProviders().map((item) => (
-                <button
-                  key={item.id}
-                  onClick={() => {
-                    setProvider(item.id);
-                    setStep("signin");
-                  }}
-                  className="flex h-7 w-full items-center gap-2 rounded-lg px-2 text-left text-[11px] text-white/70 hover:bg-white/[0.06] hover:text-white"
-                >
-                  <span className="grid h-5 w-5 place-items-center rounded-full bg-[#1c1c1c] text-[11px] font-semibold text-white/60">
-                    {item.id === "outlook"
-                      ? "M"
-                      : item.id === "icloud"
-                        ? "A"
-                        : item.id === "ics"
-                          ? "I"
-                          : "G"}
-                  </span>
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {step === "signin" && providerInfo && (
+          {realMode ? (
             <div className="flex h-[130px] flex-col items-center justify-center text-center">
               <span className="grid h-9 w-9 place-items-center rounded-full bg-[#1c1c1c] text-[13px] font-semibold text-white/70">
-                {provider === "outlook"
-                  ? "M"
-                  : provider === "icloud"
-                    ? "A"
-                    : provider === "ics"
-                      ? "I"
-                      : "G"}
+                L
               </span>
-              <p className="mt-2 text-[11px] text-white/45">{providerInfo.label}</p>
-              <PressButton
-                onClick={connect}
-                className="mt-3 h-8 rounded-full bg-white px-4 text-[11px] font-semibold text-black hover:bg-white/85"
-              >
-                {providerInfo.action}
-              </PressButton>
-            </div>
-          )}
-
-          {step === "connecting" && (
-            <div className="flex h-[130px] items-center justify-center gap-2 text-[12px] text-white/65">
-              <motion.span
-                className="h-3.5 w-3.5 rounded-full border-2 border-white/20 border-t-white"
-                animate={{ rotate: 360 }}
-                transition={{ duration: 0.8, repeat: Infinity, ease: "linear" }}
-              />
-              Connecting…
-            </div>
-          )}
-
-          {step === "connected" && (
-            <div className="flex h-[130px] flex-col items-center justify-center">
-              <span className="grid h-9 w-9 place-items-center rounded-full bg-white text-black">
-                <Check className="h-4 w-4" />
-              </span>
-              <p className="mt-2 text-[12px] font-medium text-white">Calendar connected</p>
-              <p className="text-[11px] text-white/40">{accountCount} accounts available</p>
+              <p className="mt-2 text-[12px] font-medium text-white">Local calendar</p>
+              <p className="mt-1 text-[11px] text-white/40">
+                Events stay on this PC. No account is needed.
+              </p>
               <PressButton
                 onClick={onClose}
-                className="mt-3 h-7 rounded-full bg-[#1c1c1c] px-4 text-[11px] text-white/70 hover:bg-white/15"
+                className="mt-3 h-8 rounded-full bg-white px-4 text-[11px] font-semibold text-black hover:bg-white/85"
               >
                 Done
               </PressButton>
             </div>
+          ) : (
+            <>
+              {step === "providers" && (
+                <div className="mt-1 space-y-0.5">
+                  {calendarService.getProviders().map((item) => (
+                    <button
+                      key={item.id}
+                      onClick={() => {
+                        setProvider(item.id);
+                        setStep("signin");
+                      }}
+                      className="flex h-7 w-full items-center gap-2 rounded-lg px-2 text-left text-[11px] text-white/70 hover:bg-white/[0.06] hover:text-white"
+                    >
+                      <span className="grid h-5 w-5 place-items-center rounded-full bg-[#1c1c1c] text-[11px] font-semibold text-white/60">
+                        {item.id === "outlook"
+                          ? "M"
+                          : item.id === "icloud"
+                            ? "A"
+                            : item.id === "ics"
+                              ? "I"
+                              : "G"}
+                      </span>
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {step === "signin" && providerInfo && (
+                <div className="flex h-[130px] flex-col items-center justify-center text-center">
+                  <span className="grid h-9 w-9 place-items-center rounded-full bg-[#1c1c1c] text-[13px] font-semibold text-white/70">
+                    {provider === "outlook"
+                      ? "M"
+                      : provider === "icloud"
+                        ? "A"
+                        : provider === "ics"
+                          ? "I"
+                          : "G"}
+                  </span>
+                  <p className="mt-2 text-[11px] text-white/45">{providerInfo.label}</p>
+                  <PressButton
+                    onClick={connect}
+                    className="mt-3 h-8 rounded-full bg-white px-4 text-[11px] font-semibold text-black hover:bg-white/85"
+                  >
+                    {providerInfo.action}
+                  </PressButton>
+                </div>
+              )}
+
+              {step === "connecting" && (
+                <div className="flex h-[130px] items-center justify-center gap-2 text-[12px] text-white/65">
+                  <motion.span
+                    className="h-3.5 w-3.5 rounded-full border-2 border-white/20 border-t-white"
+                    animate={{ rotate: 360 }}
+                    transition={{ duration: 0.8, repeat: Infinity, ease: "linear" }}
+                  />
+                  Connecting…
+                </div>
+              )}
+
+              {step === "connected" && (
+                <div className="flex h-[130px] flex-col items-center justify-center">
+                  <span className="grid h-9 w-9 place-items-center rounded-full bg-white text-black">
+                    <Check className="h-4 w-4" />
+                  </span>
+                  <p className="mt-2 text-[12px] font-medium text-white">Calendar connected</p>
+                  <p className="text-[11px] text-white/40">{accountCount} accounts available</p>
+                  <PressButton
+                    onClick={onClose}
+                    className="mt-3 h-7 rounded-full bg-[#1c1c1c] px-4 text-[11px] text-white/70 hover:bg-white/15"
+                  >
+                    Done
+                  </PressButton>
+                </div>
+              )}
+            </>
           )}
         </motion.div>
       )}

@@ -6,5 +6,6 @@ export const LIVE_PRIORITIES = {
   timerDone: 90,
   meetingReminder: 80,
   timer: 60,
+  calendarUpcoming: 30,
   music: 10,
 } as const;

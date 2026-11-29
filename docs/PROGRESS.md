@@ -178,6 +178,21 @@ not started / in progress / done / blocked
 - [x] Reminder evaluation tests
 - [x] Tauri calendar commands + Phase 6A acceptance pass
 
+#### Phase 6B — local calendar UI (Task 4B)
+- [x] React reads the canonical Rust snapshot through `calendarReadService` and
+      `useCalendarEvents()`; mock mode projects the existing demo fixtures into
+      the same contract, with no second real-mode store
+- [x] Calendar tab, Home event card, add/edit/delete/refresh, and calendar
+      visibility use real local events through the service layer
+- [x] Compact bar shows the next visible event; five-minute reminders come from
+      Rust events and do not replay after the compact bar is toggled
+- [x] Join appears only for HTTPS meeting URLs and routes through the service;
+      no provider API or direct network request exists in React
+- [x] No-account, empty-day, storage-error, all-day, live, and 12/24-hour states
+      follow Rust-derived data while keeping the approved layout and copy
+- [x] Verification: full test suite, TypeScript check, production build, diff
+      check, and independent review findings resolved
+
 ### Phase 7 — Capture
 - [ ] Snip via `ms-screenclip:` URI
 - [ ] Record via windows-capture (ffmpeg fallback) → MP4 in
@@ -1181,3 +1196,4 @@ Half-done / follow-ups:
 - Phase 4B: real/mock `timerService`, `useTimer()` local 250 ms countdown, new single-focus TimerView (190 px), Space toggle, compact activities derived from the Rust snapshot, idle adjust persistence + `lastCustomMs` in the payload.
 - Phase 6A (Task 1): canonical calendar model in `src-tauri/src/calendar/model.rs`, `AppSettings.calendar_accounts` now uses `CalendarAccountMeta` (legacy `status` ignored), `CalendarSnapshot.storage_errors` + `chrono::NaiveDate` all-day dates, matching TypeScript DTOs, metadata/runtime split and `local.json`/`cache.json` recovery contract documented.
 - Phase 6A (Task 2): `CalendarStore` with independent `local.json`/`cache.json` loads, 5 MiB read cap, unique hidden temp + rename atomic writes and quarantine recovery; `LocalAdapter` CRUD with monotonic persisted IDs; `CalendarEngine` snapshot/next-event derivation with deterministic ordering and timezone recomputation; pure meeting URL extraction; in-memory-only 5-minute reminder lifecycle with clock/timezone/reschedule/cancellation invalidation; 41 focused Rust tests.
+- Phase 6B (Task 4B): React calendar UI and compact bar wired to the canonical calendar service; mock read adapter, formatter helpers, read-model hook, event editor, HTTPS-only Join, Rust-driven meeting reminders, and empty/error/all-day state handling; 98 frontend tests pass with clean TypeScript, build, and diff checks.
