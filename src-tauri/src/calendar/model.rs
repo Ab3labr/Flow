@@ -71,6 +71,43 @@ pub struct CalendarAccountMeta {
   pub source_ref: Option<String>,
 }
 
+/// Identity of the always-present, local-only account. Imported calendars are
+/// extra `calendar_id`s under this account.
+pub const LOCAL_ACCOUNT_ID: &str = "local";
+pub const LOCAL_CALENDAR_ID: &str = "local";
+pub const LOCAL_ACCOUNT_COLOR: &str = "#8e8e93";
+
+impl CalendarAccountMeta {
+  pub fn local_default() -> Self {
+    let mut calendar_visibility = BTreeMap::new();
+    calendar_visibility.insert(LOCAL_CALENDAR_ID.to_string(), true);
+    let mut calendar_names = BTreeMap::new();
+    calendar_names.insert(LOCAL_CALENDAR_ID.to_string(), "Local calendar".to_string());
+    Self {
+      id: LOCAL_ACCOUNT_ID.to_string(),
+      provider: ProviderKind::Local,
+      name: "Local".to_string(),
+      email: None,
+      color: LOCAL_ACCOUNT_COLOR.to_string(),
+      visible: true,
+      calendar_visibility,
+      calendar_names,
+      source_ref: None,
+    }
+  }
+}
+
+/// Adds the built-in local account when it is missing. Idempotent: an existing
+/// `local` account (including imported calendar metadata) is never replaced.
+/// Returns true when the account was inserted.
+pub fn ensure_local_account(accounts: &mut Vec<CalendarAccountMeta>) -> bool {
+  if accounts.iter().any(|account| account.id == LOCAL_ACCOUNT_ID) {
+    return false;
+  }
+  accounts.insert(0, CalendarAccountMeta::local_default());
+  true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarRuntimeInfo {
@@ -225,6 +262,38 @@ pub struct CalendarSnapshot {
 mod tests {
   use super::*;
   use crate::settings::AppSettings;
+
+  #[test]
+  fn local_account_default_is_local_only() {
+    let account = CalendarAccountMeta::local_default();
+    assert_eq!(account.id, LOCAL_ACCOUNT_ID);
+    assert_eq!(account.provider, ProviderKind::Local);
+    assert_eq!(account.email, None);
+    assert_eq!(account.source_ref, None);
+    assert!(account.visible);
+    assert_eq!(account.calendar_visibility.get(LOCAL_CALENDAR_ID), Some(&true));
+    assert_eq!(
+      account.calendar_names.get(LOCAL_CALENDAR_ID).map(String::as_str),
+      Some("Local calendar")
+    );
+  }
+
+  #[test]
+  fn ensure_local_account_is_idempotent_and_preserves_metadata() {
+    let mut accounts = Vec::new();
+    assert!(ensure_local_account(&mut accounts));
+    assert_eq!(accounts.len(), 1);
+
+    accounts[0]
+      .calendar_names
+      .insert("ics-import-1".to_string(), "Team feed".to_string());
+    assert!(!ensure_local_account(&mut accounts));
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(
+      accounts[0].calendar_names.get("ics-import-1").map(String::as_str),
+      Some("Team feed")
+    );
+  }
 
   #[test]
   fn settings_deserializes_without_runtime_status() {

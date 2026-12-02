@@ -53,6 +53,54 @@ fn utc_ms(day: u32, hour: u32, minute: u32) -> i64 {
         .timestamp_millis()
 }
 
+fn timed_event(id: &str, start_ms: i64, end_ms: i64) -> StoredCalendarEvent {
+    StoredCalendarEvent {
+        id: id.to_string(),
+        account_id: "local".to_string(),
+        calendar_id: "local".to_string(),
+        provider: ProviderKind::Local,
+        source_id: id.to_string(),
+        title: "Standup".to_string(),
+        description: None,
+        location: None,
+        url: None,
+        status: EventStatus::Confirmed,
+        transparency: Transparency::Opaque,
+        visibility: Visibility::Public,
+        timing: EventTiming::Timed {
+            start: EventMoment {
+                instant_ms: start_ms,
+                original: OriginalDateTime {
+                    raw: String::new(),
+                    kind: OriginalDateTimeKind::Utc,
+                    timezone: None,
+                    offset_minutes: None,
+                },
+            },
+            end: EventMoment {
+                instant_ms: end_ms,
+                original: OriginalDateTime {
+                    raw: String::new(),
+                    kind: OriginalDateTimeKind::Utc,
+                    timezone: None,
+                    offset_minutes: None,
+                },
+            },
+        },
+        recurrence: RecurrenceIdentity {
+            series_id: None,
+            recurrence_id: None,
+            is_exception: false,
+            sequence: None,
+            rrule: None,
+            rdates: Vec::new(),
+            exdates: Vec::new(),
+        },
+        meeting: None,
+        source_updated_at: None,
+    }
+}
+
 #[test]
 fn phase6a_create_edit_delete_persists() {
     let dir = temp_dir("crud");
@@ -371,6 +419,193 @@ fn phase6a_timezone_change_recomputes_floating_event() {
             assert_eq!(start.original.raw, "20261125T090000");
         }
         _ => panic!("expected timed"),
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase6a_fresh_install_seeds_local_account() {
+    let dir = temp_dir("seed-fresh");
+    let mut state = CalendarState::new(dir.clone()).unwrap();
+
+    let snap = state.snapshot();
+    assert_eq!(snap.accounts.len(), 1);
+    let account = &snap.accounts[0];
+    assert_eq!(account.id, "local");
+    assert_eq!(account.calendars.len(), 1);
+    assert_eq!(account.calendars[0].id, "local");
+    assert_eq!(account.calendars[0].name, "Local calendar");
+    assert!(account.calendars[0].visible);
+
+    // Task 4's Add/Edit path is reachable without an import.
+    let created = state
+        .mutate_local(|adapter, _| adapter.create(draft("Local note", now_ms() + 120_000)).map(|_| ()))
+        .unwrap();
+    assert_eq!(created.events[0].account_id, "local");
+    assert!(created.events[0].is_editable);
+
+    // The seed is persisted, not just held in memory.
+    let json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(json["calendarAccounts"][0]["id"], "local");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase6a_existing_settings_migrate_without_duplicating_local_account() {
+    let dir = temp_dir("seed-existing");
+    fs::write(
+        dir.join("settings.json"),
+        r##"{
+          "settingsVersion": 2,
+          "calendarAccounts": [
+            {
+              "id": "local",
+              "provider": "local",
+              "name": "Local",
+              "email": null,
+              "color": "#8e8e93",
+              "visible": true,
+              "calendarVisibility": { "local": true, "ics-import-1": true },
+              "calendarNames": {
+                "local": "Local calendar",
+                "ics-import-1": "Team feed"
+              },
+              "sourceRef": null
+            },
+            {
+              "id": "google-work",
+              "provider": "google",
+              "name": "Google Calendar",
+              "email": "me@example.com",
+              "color": "#a970ff",
+              "visible": true,
+              "calendarVisibility": {},
+              "calendarNames": {},
+              "sourceRef": null
+            }
+          ]
+        }"##,
+    )
+    .unwrap();
+
+    let state = CalendarState::new(dir.clone()).unwrap();
+    let snap = state.snapshot();
+    assert_eq!(snap.accounts.len(), 2);
+    let local = snap
+        .accounts
+        .iter()
+        .find(|account| account.id == "local")
+        .expect("local account missing");
+    let names: Vec<&str> = local.calendars.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["Team feed", "Local calendar"]);
+    assert!(snap.accounts.iter().any(|account| account.id == "google-work"));
+
+    // An imported calendar event lives under the same built-in local account
+    // and is visible through it.
+    let mut state = state;
+    let mut imported = timed_event("ics-event-1", now_ms() + 300_000, now_ms() + 900_000);
+    imported.calendar_id = "ics-import-1".to_string();
+    state.cache.cache_events.push(imported);
+    state.rebuild_engine();
+    let imported_event = state
+        .snapshot()
+        .events
+        .into_iter()
+        .find(|event| event.id == "ics-event-1")
+        .expect("imported calendar event missing");
+    assert_eq!(imported_event.account_id, "local");
+    assert_eq!(imported_event.calendar_id, "ics-import-1");
+
+    // Repeating initialization must not add another local account.
+    let reloaded = CalendarState::new(dir.clone()).unwrap();
+    assert_eq!(
+        reloaded
+            .snapshot()
+            .accounts
+            .iter()
+            .filter(|account| account.id == "local")
+            .count(),
+        1
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase6a_repeated_initialization_keeps_local_visibility() {
+    let dir = temp_dir("seed-repeat");
+    let mut state = CalendarState::new(dir.clone()).unwrap();
+    state.set_calendar_visible("local", "local", false).unwrap();
+    drop(state);
+
+    for _ in 0..2 {
+        let state = CalendarState::new(dir.clone()).unwrap();
+        let snap = state.snapshot();
+        assert_eq!(snap.accounts.len(), 1);
+        assert_eq!(snap.accounts[0].id, "local");
+        assert!(!snap.accounts[0].calendars[0].visible);
+
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+        let accounts = json["calendarAccounts"].as_array().unwrap();
+        assert_eq!(
+            accounts
+                .iter()
+                .filter(|account| account["id"] == "local")
+                .count(),
+            1
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase6a_reminder_tick_emits_candidate_and_null_through_injected_emitter() {
+    let dir = temp_dir("reminder-tick");
+    let mut state = CalendarState::new(dir.clone()).unwrap();
+
+    let captured = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let events = captured.clone();
+    state.set_event_emitter(Arc::new(move |name: &str, payload: serde_json::Value| {
+        events.lock().unwrap().push((name.to_string(), payload));
+    }));
+
+    let now = now_ms();
+    let start = now + 120_000;
+    // Seed the cache directly so the only evaluated reminder is the tick.
+    state.cache.local_events.push(timed_event(
+        "local-event-1",
+        start,
+        start + 3_600_000,
+    ));
+    state.rebuild_engine();
+
+    state.tick_reminders(now);
+    {
+        let captured = captured.lock().unwrap();
+        let (name, payload) = captured
+            .iter()
+            .find(|(name, _)| name == "calendar-reminder")
+            .expect("candidate reminder was not emitted");
+        assert_eq!(name, "calendar-reminder");
+        assert_eq!(payload["eventId"], "local-event-1");
+        assert_eq!(payload["activityId"], "meeting");
+    }
+
+    // After the start the reminder is cleared with the null payload.
+    state.tick_reminders(start + 1);
+    {
+        let captured = captured.lock().unwrap();
+        let (_, payload) = captured
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "calendar-reminder")
+            .expect("clearing reminder was not emitted");
+        assert!(payload.is_null());
     }
 
     let _ = fs::remove_dir_all(&dir);

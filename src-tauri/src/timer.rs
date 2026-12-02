@@ -496,11 +496,7 @@ fn persist<F>(app: &AppHandle, update: F)
 where
   F: FnOnce(&mut crate::settings::AppSettings),
 {
-  let result = (|| -> Result<(), String> {
-    let mut settings = crate::settings::load_or_default(app);
-    update(&mut settings);
-    crate::settings::save_settings(app, &settings)
-  })();
+  let result = crate::settings::update(app, update).map(|_| ());
   if let Err(err) = result {
     log::warn!("timer: failed to save timer settings: {err}");
   }

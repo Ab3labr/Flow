@@ -24,10 +24,21 @@ fn naive_ms(naive: NaiveDateTime, tz_id: &str) -> i64 {
 
 fn recompute_ms(moment: &EventMoment, tz_id: &str) -> i64 {
   match moment.original.kind {
-    // One shared parser with reminders: floating/named-zone raw values carry
-    // the authority, including a trailing Z suffix (treated as UTC).
-    OriginalDateTimeKind::Floating | OriginalDateTimeKind::NamedTz => {
+    // A floating value has no zone of its own, so it moves with the viewer.
+    OriginalDateTimeKind::Floating => {
       normalize_floating_start_ms(&moment.original.raw, tz_id).unwrap_or(moment.instant_ms)
+    }
+    // A named zone keeps its original IANA identity: only the display zone
+    // changes when the user moves. One shared parser with reminders: a raw
+    // trailing Z stays authoritative as UTC.
+    OriginalDateTimeKind::NamedTz => {
+      let zone = moment
+        .original
+        .timezone
+        .as_deref()
+        .filter(|candidate| Tz::from_str(candidate).is_ok())
+        .unwrap_or(tz_id);
+      normalize_floating_start_ms(&moment.original.raw, zone).unwrap_or(moment.instant_ms)
     }
     OriginalDateTimeKind::Utc | OriginalDateTimeKind::DateOnly => moment.instant_ms,
   }
@@ -303,6 +314,40 @@ mod tests {
       status,
       transparency,
     )
+  }
+
+  fn named_tz(
+    id: &str,
+    tz_id: &str,
+    start_raw: &str,
+    end_raw: &str,
+  ) -> StoredCalendarEvent {
+    let mut event = timed_raw(
+      id,
+      "local",
+      "local",
+      0,
+      0,
+      start_raw,
+      end_raw,
+      OriginalDateTimeKind::NamedTz,
+      EventStatus::Confirmed,
+      Transparency::Opaque,
+    );
+    if let EventTiming::Timed { start, end } = &mut event.timing {
+      start.original.timezone = Some(tz_id.to_string());
+      end.original.timezone = Some(tz_id.to_string());
+    }
+    event
+  }
+
+  fn utc_date_ms(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> i64 {
+    NaiveDate::from_ymd_opt(year, month, day)
+      .unwrap()
+      .and_hms_opt(hour, minute, 0)
+      .unwrap()
+      .and_utc()
+      .timestamp_millis()
   }
 
   fn timed_raw(
@@ -588,6 +633,70 @@ mod tests {
     let view = engine.next_event(utc_ms(25, 8, 0)).unwrap();
     assert_eq!(view.starts_at, utc_ms(25, 9, 0));
     assert_eq!(view.ends_at, utc_ms(25, 10, 0));
+  }
+
+  #[test]
+  fn named_tz_recomputed_in_original_zone_not_display_zone() {
+    // 09:00 Europe/Berlin is 08:00 UTC in December. The stored instants are
+    // deliberately zero so only the recomputed value can satisfy the asserts.
+    let events = vec![named_tz(
+      "berlin",
+      "Europe/Berlin",
+      "20261201T090000",
+      "20261201T100000",
+    )];
+    let new_york = CalendarEngine::new(
+      cache(events.clone()),
+      vec![account("local", true, None)],
+      "America/New_York",
+    );
+    let snapshot = new_york.snapshot(utc_ms(25, 9, 30));
+    let event = &snapshot.events[0];
+    assert_eq!(event.starts_at, utc_date_ms(2026, 12, 1, 8, 0));
+    assert_eq!(event.ends_at, utc_date_ms(2026, 12, 1, 9, 0));
+    assert_eq!(event.time, "03:00 - 04:00");
+    assert_eq!(event.timezone.as_deref(), Some("Europe/Berlin"));
+
+    let tokyo = CalendarEngine::new(
+      cache(events),
+      vec![account("local", true, None)],
+      "Asia/Tokyo",
+    );
+    let snapshot = tokyo.snapshot(utc_ms(25, 9, 30));
+    let event = &snapshot.events[0];
+    assert_eq!(event.starts_at, utc_date_ms(2026, 12, 1, 8, 0));
+    assert_eq!(event.ends_at, utc_date_ms(2026, 12, 1, 9, 0));
+    assert_eq!(event.time, "17:00 - 18:00");
+  }
+
+  #[test]
+  fn named_tz_recomputation_uses_offset_at_event_instant() {
+    let events = vec![
+      named_tz(
+        "winter",
+        "Europe/Berlin",
+        "20261201T090000",
+        "20261201T100000",
+      ),
+      named_tz(
+        "summer",
+        "Europe/Berlin",
+        "20270721T090000",
+        "20270721T100000",
+      ),
+    ];
+    let engine = CalendarEngine::new(cache(events), vec![account("local", true, None)], "UTC");
+    let snapshot = engine.snapshot(utc_ms(25, 9, 0));
+    let starts: Vec<i64> = snapshot.events.iter().map(|event| event.starts_at).collect();
+    assert_eq!(
+      starts,
+      vec![
+        utc_date_ms(2026, 12, 1, 8, 0),
+        utc_date_ms(2027, 7, 21, 7, 0),
+      ]
+    );
+    assert_eq!(snapshot.events[0].time, "08:00 - 09:00");
+    assert_eq!(snapshot.events[1].time, "07:00 - 08:00");
   }
 
   #[test]

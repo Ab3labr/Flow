@@ -57,6 +57,9 @@ Calendar (Phase 6A)
   stable display labels persist in `CalendarAccountMeta.calendar_names`.
 - Canonical stored events contain no derived display fields (`time`, `detail`,
   `live`, `isEditable`); those exist only in `CalendarEventView`.
+- icalendar 0.17.17 (`parser`, `recurrence`, `chrono-tz` features): maintained RFC 5545 parser whose recurrence support covers bounded RRULE/RDATE/EXDATE expansion without hand-rolled recurrence code.
+- chrono-tz directly pinned to =0.10.4: directly pinned IANA timezone database used to validate ICS TZIDs without relying on a transitive dependency.
+- tauri-plugin-dialog 2 on the Rust side: native OS file picker for user-selected local .ics files without giving the webview filesystem access.
 
 Global shortcuts
 - Defaults are `Alt+N` (open Notes), `Alt+C` (next track) and `Alt+Z`

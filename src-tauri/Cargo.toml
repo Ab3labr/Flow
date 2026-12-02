@@ -22,8 +22,10 @@ serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 # Phase 6A: canonical all-day dates use chrono::NaiveDate with serde support.
 chrono = { version = "0.4", default-features = false, features = ["serde"] }
-# Phase 6A: floating/named-timezone instants require the IANA timezone database.
-chrono-tz = "0.10"
+# Phase 6C-lite: maintained RFC 5545 parser whose recurrence support covers bounded RRULE/RDATE/EXDATE expansion without hand-rolled recurrence code.
+icalendar = { version = "=0.17.17", default-features = false, features = ["parser", "recurrence", "chrono-tz"] }
+# Phase 6C-lite: directly pinned IANA timezone database used to validate ICS TZIDs without relying on a transitive dependency.
+chrono-tz = "=0.10.4"
 log = "0.4"
 # Decode SMTC album art (PNG/JPEG verbatim, other formats re-encoded) and
 # re-encode a 256 px JPEG; gif/bmp/webp are needed to sniff-and-normalise art.
@@ -32,6 +34,8 @@ tauri = { version = "2.12.6", features = ["tray-icon"] }
 tauri-plugin-log = "2"
 # Phase 4A: native Windows toast when the timer finishes (the notch is hidden).
 tauri-plugin-notification = "2"
+# Phase 6C-lite: native OS file picker for user-selected local .ics files without giving the webview filesystem access.
+tauri-plugin-dialog = "2"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_System_Threading",

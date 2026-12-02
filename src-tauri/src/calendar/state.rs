@@ -1,14 +1,12 @@
 use crate::calendar::adapters::local::{CalendarError, LocalAdapter, LocalEventDraft};
 use crate::calendar::engine::CalendarEngine;
-use crate::calendar::model::{CalendarAccountMeta, CalendarSnapshot};
+use crate::calendar::model::{ensure_local_account, CalendarAccountMeta, CalendarSnapshot};
 use crate::calendar::reminders::{ReminderCandidate, ReminderState};
 use crate::calendar::store::{CalendarCache, CalendarStore};
 use crate::settings::AppSettings;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter};
 
 pub type CalendarEventEmitter = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 pub type CalendarAccountsSaver =
@@ -30,7 +28,11 @@ pub struct CalendarState {
 impl CalendarState {
     pub fn new(config_dir: PathBuf) -> Result<Self, String> {
         let cache = CalendarStore::load(&config_dir).map_err(|e| format!("{:?}", e))?;
-        let accounts = load_accounts(&config_dir);
+        let mut accounts = load_accounts(&config_dir);
+        // Fresh installs and pre-seed settings get the built-in local account.
+        if ensure_local_account(&mut accounts) {
+            save_accounts(&config_dir, &accounts, None)?;
+        }
         let mut state = Self {
             config_dir,
             tz_id: "UTC".to_string(),
@@ -182,6 +184,16 @@ impl CalendarState {
             }
         }
     }
+
+    /// One reminder-thread evaluation. Uses the injected emitter so the
+    /// periodic path shares the same sink as command mutations.
+    pub fn tick_reminders(&mut self, now_ms: i64) {
+        self.rebuild_engine();
+        let snap = self.engine.snapshot(now_ms);
+        let tz = self.tz_id.clone();
+        let candidates = self.reminder_state.evaluate(now_ms, &tz, &snap.events);
+        self.emit_reminder(candidates.into_iter().next());
+    }
 }
 
 #[tauri::command]
@@ -278,20 +290,14 @@ pub fn calendar_changes(
     Ok(guard.last_changed_ids.clone())
 }
 
-pub fn start_reminder_thread(handle: AppHandle, state: Arc<Mutex<CalendarState>>) {
+pub fn start_reminder_thread(state: Arc<Mutex<CalendarState>>) {
     let _ = std::thread::Builder::new()
         .name("float-calendar-reminders".to_string())
         .spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
             let now_ms = current_time_ms();
             let mut guard = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.rebuild_engine();
-            let snap = guard.engine.snapshot(now_ms);
-            let tz = guard.tz_id.clone();
-            let candidates = guard.reminder_state.evaluate(now_ms, &tz, &snap.events);
-            let first = candidates.into_iter().next();
-            drop(guard);
-            let _ = handle.emit("calendar-reminder", first);
+            guard.tick_reminders(now_ms);
         });
 }
 
@@ -323,30 +329,5 @@ fn save_accounts(
     if let Some(save) = accounts_saver {
         return save(accounts);
     }
-    let path = config_dir.join("settings.json");
-    let mut settings: AppSettings = fs::read_to_string(&path)
-        .ok()
-        .and_then(|content| serde_json::from_str(&content).ok())
-        .unwrap_or_default();
-    settings.calendar_accounts = accounts.to_vec();
-    let content = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    atomic_write(&path, &content)
-}
-
-fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
-    let parent = path.parent().ok_or_else(|| "Missing directory".to_string())?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("settings.json");
-    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), sequence));
-    if let Err(error) = fs::write(&temp, content) {
-        let _ = fs::remove_file(&temp);
-        return Err(error.to_string());
-    }
-    if let Err(error) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(error.to_string());
-    }
-    Ok(())
+    crate::settings::set_calendar_accounts_at(config_dir, accounts)
 }
