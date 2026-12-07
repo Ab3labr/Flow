@@ -82,6 +82,34 @@ export type Note = {
   updatedAt: number;
 };
 
+export type OverlayPosition = "topLeft" | "topRight" | "bottomLeft" | "bottomRight";
+
+export type FpsStatus =
+  | "disabled" | "unavailable" | "starting" | "running"
+  | "noFrames" | "permissionRequired" | "notInstalled";
+
+export type PerformanceMetrics = {
+  cpuPercent: number | null;
+  cpuTempC: number | null;
+  gpuPercent: number | null;
+  gpuTempC: number | null;
+  ramPercent: number | null;
+  ramUsedBytes: number | null;
+  ramTotalBytes: number | null;
+  netDownBytesPerSec: number | null;
+  netUpBytesPerSec: number | null;
+  gatewayLatencyMs: number | null;
+  fps: number | null;
+  fpsStatus: FpsStatus;
+  capturedAtMs: number;
+};
+
+export type PerformanceSnapshot = {
+  visible: boolean;
+  position: OverlayPosition;
+  metrics: PerformanceMetrics | null;
+};
+
 export type NotchSettings = {
   topEdge: boolean;
   altAlt: boolean;
@@ -106,6 +134,11 @@ export type NotchSettings = {
   notesLastId: string | null;
   /** Last edit timestamp for `notesLastId`. */
   notesLastEditedMs: number;
+  performanceBar: boolean;
+  performanceGameDetection: boolean;
+  performanceCreativeDetection: boolean;
+  performanceFps: boolean;
+  performancePosition: OverlayPosition;
 };
 
 export const DEFAULT_NOTCH_SETTINGS: NotchSettings = {
@@ -129,4 +162,9 @@ export const DEFAULT_NOTCH_SETTINGS: NotchSettings = {
   notesNewAfterMinutes: 720,
   notesLastId: null,
   notesLastEditedMs: 0,
+  performanceBar: false,
+  performanceGameDetection: false,
+  performanceCreativeDetection: false,
+  performanceFps: false,
+  performancePosition: "topRight",
 };

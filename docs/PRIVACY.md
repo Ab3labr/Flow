@@ -43,15 +43,66 @@ adding any file/store or outbound request. See `AGENTS.md` (PRIVACY) and
   local `%APPDATA%\Float\logs\float.log` (same 1 MB cap, never uploaded), so an
   unmatched app can be diagnosed on this machine.
 
+## (ab) Performance Bar local readings
+
+- Detection is foreground-only and stays in process memory: the executable path
+  and name, whether the window covers its monitor, Windows'
+  `SHQueryUserNotificationState` D3D-fullscreen flag, and the read-only
+  `HKCU\System\GameConfigStore\Children\*\MatchedExeFullPath` values that Xbox
+  Game Bar registers. Window titles and document names are never read, and
+  executable names/paths are never logged, persisted or emitted to the
+  frontend.
+- Optional FPS (off by default; requires Performance bar + Games + FPS for
+  games; supported foreground *games* only, never creative apps). Float uses a
+  bundled local **Intel PresentMon** console provider (MIT; version 2.6.1;
+  source + license + checksum shipped in `src-tauri/resources/presentmon`).
+  No rendering injection, rendering-API hooks, driver/service installation,
+  elevation, external server, telemetry, game titles, document names, frame
+  contents, or screenshots. PresentMon receives only the game's executable
+  *name*; Float reads per-frame `MsBetweenPresents` numeric data from its
+  stdout for that executable, in memory. The only matching/filtered field for
+  FPS is `Application == executable name`; `MsBetweenPresents` supplies frame
+  time; process IDs, swap-chain addresses, PresentMode, timestamps or other
+  PresentMon columns, if present, are not read into Float metrics and are never
+  logged/persisted/uploaded. FPS aggregation is per one-second window
+  (FPS = frames / total frame time); invalid/unavailable values are not
+  fabricated. FPS payload added to the local `performance-metrics` IPC event is
+  a number or `null`, plus `fpsStatus`, never a name/path/content. The child
+  uses unique local ETW session `FloatPerformanceFPS`; no session named
+  otherwise is touched. Child + session + readers + Float-owned Windows
+  watchdog are cleaned up when FPS stops or Float shuts down; no capture or
+  metric polling while inactive. Real-time ETW permission may require adding
+  the user (not Float) to **Performance Log Users** by an administrator;
+  sign out/in; no elevation requested; FPS can stay off. See
+  `docs/FPS_SETUP.md`. Permission-denied/unavailable FPS does not affect
+  other metrics.
+- The bar reads OS performance counters only while it is visible:
+  `GetSystemTimes` (CPU), `GlobalMemoryStatusEx` (RAM), PDH
+  `\GPU Engine(*)\Utilization Percentage`, IP Helper interface octet counters
+  for the active default-route interface, local default-gateway ICMP echo, and
+  the NVIDIA NVML API loaded from the installed driver (`nvml.dll`) for GPU
+  temperature. No process names, window titles, document names or file content
+  are collected. Missing counters/sensors are shown as unavailable. Optional
+  FPS adds only frame-time numeric readings for the current supported game
+  while active.
+- The gateway probe sends ICMP echo requests only to the local default gateway
+  read from the routing table, at most once every 5 seconds with a 600 ms
+  timeout. It is labelled "LAN" in the bar and is never an internet speed test,
+  game-server ping or external host.
+- Nothing here leaves the PC. The only payload is the local Tauri IPC
+  `performance-metrics` event (numeric readings) plus
+  `performance-visibility`. There is no telemetry, server, account, history or
+  stored reading.
+
 ## (b) Data inventory — every file or store the app writes
 
 | Store | Path (Windows) | What it holds | Status |
 | --- | --- | --- | --- |
-| `settings.json` | `%APPDATA%\com.float.app.windows\settings.json` (Tauri `app_config_dir()` = config dir + bundle identifier `com.float.app.windows`) | `settingsVersion`, notch toggles / shortcut, `hotkeysEnabled`, `hotkeyNotes`, `hotkeyNext`, `hotkeyPrev`, `notesFolder` override, `notesNewAfterMinutes`, `notesLastId`, `notesLastEditedMs`, `calendarAccounts` metadata, `timerCustomTimes`, `timerDurationMs`, `timerLastCustomMs`, `timerSound`, `compactPrivacy`. The two notes pointers store only the last file name and edit time, never note text. No credentials or tokens. | Implemented (`src-tauri/src/lib.rs`, `settings` module). |
+| `settings.json` | `%APPDATA%\com.float.app.windows\settings.json` (Tauri `app_config_dir()` = config dir + bundle identifier `com.float.app.windows`) | `settingsVersion`, notch toggles / shortcut, `hotkeysEnabled`, `hotkeyNotes`, `hotkeyNext`, `hotkeyPrev`, `notesFolder` override, `notesNewAfterMinutes`, `notesLastId`, `notesLastEditedMs`, `calendarAccounts` metadata, `timerCustomTimes`, `timerDurationMs`, `timerLastCustomMs`, `timerSound`, `compactPrivacy`, `performanceBar`, `performanceGameDetection`, `performanceCreativeDetection`, `performanceFps`, `performancePosition`. The two notes pointers store only the last file name and edit time, never note text. No credentials or tokens. | Implemented (`src-tauri/src/lib.rs`, `settings` module). |
 | `settings.json.tmp` | Same directory as `settings.json` | Transient atomic-write temp file during `settings_set` / version migration. | Implemented. |
 | Notes folder | `settings.notesFolder` if set, otherwise `Documents\Float Notes` | Markdown note files named `YYYY-MM-DD HH-mm-ss {slug}.md`; `# title` followed by a blank line and the body, or a `#` marker for an empty title. Personal note text. Deleted notes move to the Windows Recycle Bin. | Implemented (`src-tauri/src/notes.rs`): atomic save, list/get/delete, local only. |
 | Notes temp file | Same notes folder, hidden `.{note-file}.{pid}.{counter}.tmp` | Transient copy of a note during an atomic save; renamed over the real file immediately. | Implemented; stays on this PC and no note text is logged. |
-| Logs | `%APPDATA%\Float\logs\float.log` (pinned by `app > appDirectoriesOverride.log`; rotation keeps one file) | Error-level view-crash lines always (tab name, error message, React component stack). When `FLOAT_DEBUG=1` also startup/trigger/window geometry, media session/title/artist and art diagnostics, plus raw local mic/camera registry subkey names. Never note bodies, note text or file contents. | Implemented; debug/info off unless `FLOAT_DEBUG=1`, error level always on. |
+| Logs | `%APPDATA%\Float\logs\float.log` (pinned by `app > appDirectoriesOverride.log`; rotation keeps one file) | Error-level view-crash lines always (tab name, error message, React component stack). When `FLOAT_DEBUG=1` also startup/trigger/window geometry, media session/title/artist and art diagnostics. No executable names, window titles, document names, raw mic/camera registry subkey names, note bodies, note text or file contents are logged. | Implemented; debug/info off unless `FLOAT_DEBUG=1`, error level always on. |
 | Webview storage | Tauri webview data dir under `%LOCALAPPDATA%\com.float.app.windows\` (localStorage / HTTP cache / IndexedDB) | Only what the webview itself caches; the real app uses Tauri commands, not localStorage. | Runtime-managed by WebView2. |
 | Browser-prototype localStorage | `notch-notes`, `float-mock-notch-settings`, `notch-timer-duration`, `notch-timer-last-custom` | Mock notes (titles/bodies), mock settings, mock timer values. **Browser prototype only** (`VITE_USE_MOCK=1`); the real app does not use these keys. | Implemented (`src/services/mockServices.ts`). |
 | Calendar cache | Planned local ICS cache (`docs/ARCHITECTURE.md`) | Event data fetched directly from the user's own ICS source. | Not implemented; no file written today. No credentials stored by Float. |

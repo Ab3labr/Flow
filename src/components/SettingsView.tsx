@@ -10,6 +10,7 @@ import {
   type ShortcutField,
 } from "../services/shortcuts";
 import type { HotkeyFailures } from "../services/uiService";
+import type { OverlayPosition } from "../services/types";
 import { CalendarAccountRow, CalendarConnectSheet } from "./CalendarConnect";
 
 export type { NotchSettings };
@@ -92,6 +93,13 @@ const FAILURE_KEY: Record<ShortcutField, keyof HotkeyFailures> = {
   hotkeyNext: "next",
   hotkeyPrev: "prev",
 };
+
+const POSITIONS: { value: OverlayPosition; label: string }[] = [
+  { value: "topLeft", label: "Top left" },
+  { value: "topRight", label: "Top right" },
+  { value: "bottomLeft", label: "Bottom left" },
+  { value: "bottomRight", label: "Bottom right" },
+];
 
 export function SettingsView({
   settings,
@@ -272,6 +280,129 @@ export function SettingsView({
         <p className="mb-1.5 mt-1.5 text-[10px] text-white/35">
           Click a shortcut, then press a modifier and key. Held keys fire once.
         </p>
+
+<p className="mb-1.5 mt-3 text-[11px] font-semibold uppercase tracking-[.08em] text-white/40">
+          Performance bar
+        </p>
+        <div className="overflow-hidden rounded-[14px] border border-[#1f1f1f] bg-[#121212]">
+          <div className="flex h-8 items-center justify-between border-b border-white/[0.06] px-2.5">
+            <span
+              className={`text-[11px] transition-colors ${
+                settings.performanceBar ? "text-white" : "text-white/50"
+              }`}
+            >
+              Show over games &amp; creative apps
+            </span>
+            <Toggle
+              value={settings.performanceBar}
+              onChange={() => onChange({ ...settings, performanceBar: !settings.performanceBar })}
+            />
+          </div>
+          <div
+            className={`flex h-8 items-center justify-between border-b border-white/[0.06] pl-6 pr-2.5 ${
+              settings.performanceBar ? "" : "opacity-50"
+            }`}
+          >
+            <span
+              className={`text-[11px] transition-colors ${
+                settings.performanceBar && settings.performanceGameDetection
+                  ? "text-white"
+                  : "text-white/50"
+              }`}
+            >
+              Games
+            </span>
+            <Toggle
+              value={settings.performanceBar && settings.performanceGameDetection}
+              onChange={() =>
+                onChange({
+                  ...settings,
+                  performanceGameDetection: !settings.performanceGameDetection,
+                })
+              }
+            />
+          </div>
+          <div
+            className={`flex h-8 items-center justify-between border-b border-white/[0.06] pl-6 pr-2.5 ${
+              settings.performanceBar ? "" : "opacity-50"
+            }`}
+          >
+            <span
+              className={`text-[11px] transition-colors ${
+                settings.performanceBar && settings.performanceCreativeDetection
+                  ? "text-white"
+                  : "text-white/50"
+              }`}
+            >
+              Creative apps
+            </span>
+            <Toggle
+              value={settings.performanceBar && settings.performanceCreativeDetection}
+              onChange={() =>
+                onChange({
+                  ...settings,
+                  performanceCreativeDetection: !settings.performanceCreativeDetection,
+                })
+              }
+            />
+          </div>
+          <div
+            className={`flex h-8 items-center justify-between border-b border-white/[0.06] pl-6 pr-2.5 ${
+              settings.performanceBar ? "" : "opacity-50"
+            }`}
+          >
+            <span
+              className={`text-[11px] transition-colors ${
+                settings.performanceBar && settings.performanceFps ? "text-white" : "text-white/50"
+              }`}
+            >
+              FPS for games
+            </span>
+            <Toggle
+              value={settings.performanceBar && settings.performanceFps}
+              onChange={() =>
+                onChange({
+                  ...settings,
+                  performanceFps: !settings.performanceFps,
+                })
+              }
+            />
+          </div>
+          {settings.performanceFps && settings.performanceGameDetection && (
+            <p className="mx-2.5 my-2 rounded-md border border-white/[0.06] bg-white/[0.03] p-2 text-[9.5px] leading-relaxed text-white/45">
+              FPS uses local PresentMon frame data for supported games only. If FPS says permission
+              is required, an administrator can add this Windows account to <strong>Performance Log
+              Users</strong>, then you sign out and back in. No elevation is requested. FPS can stay
+              off; other metrics still work. Setup: <code>docs/FPS_SETUP.md</code>.
+            </p>
+          )}
+
+          <div
+            className={`flex h-9 items-center justify-between pl-6 pr-2.5 ${
+              settings.performanceBar ? "" : "opacity-50"
+            }`}
+          >
+            <span className="text-[11px] text-white/50">Position</span>
+            <select
+              aria-label="Performance bar position"
+              value={settings.performancePosition}
+              disabled={!settings.performanceBar}
+              onChange={(event) =>
+                onChange({
+                  ...settings,
+                  performancePosition: event.target.value as OverlayPosition,
+                })
+              }
+              className="rounded-md border border-white/10 bg-[#1c1c1c] px-1.5 py-0.5 text-[11px] text-white/70 outline-none focus-visible:ring-2 focus-visible:ring-white/70 disabled:opacity-60"
+            >
+              {POSITIONS.map(({ value, label }) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
 
         <p className="mb-1.5 mt-3 text-[11px] font-semibold uppercase tracking-[.08em] text-white/40">
           Compact bar

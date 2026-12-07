@@ -21,6 +21,14 @@
     background: transparent;
   }
 
+  /* Performance overlay: the window is only a canvas for the small bar. */
+  :root.performance-window,
+  :root.performance-window body,
+  :root.performance-window #root {
+    height: 100%;
+    background: transparent;
+  }
+
   button,
   input {
     outline: none;

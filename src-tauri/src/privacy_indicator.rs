@@ -429,24 +429,18 @@ mod registry {
     );
   }
 
-  fn read_kind(kind: DeviceKind, debug: bool) -> Snapshot {
+  fn read_kind(kind: DeviceKind, _debug: bool) -> Snapshot {
     let mut snapshot = Snapshot::new();
     let Some(root) = open_key(HKEY_CURRENT_USER, kind.registry_path()) else {
       return snapshot;
     };
 
     for name in enumerate_subkeys(root.raw()) {
-      if debug {
-        log::info!("[privacy] raw {kind:?} subkey: {name}");
-      }
       if name.eq_ignore_ascii_case(NONPACKAGED) {
         let Some(nonpackaged) = open_key(root.raw(), &name) else {
           continue;
         };
         for exe in enumerate_subkeys(nonpackaged.raw()) {
-          if debug {
-            log::info!("[privacy] raw {kind:?} NonPackaged subkey: {exe}");
-          }
           if let Some(app) = open_key(nonpackaged.raw(), &exe) {
             add_app(&mut snapshot, kind, &exe, app.raw());
           }
@@ -459,9 +453,9 @@ mod registry {
     snapshot
   }
 
-  pub(super) fn read_snapshot(debug: bool) -> Snapshot {
-    let mut snapshot = read_kind(DeviceKind::Microphone, debug);
-    snapshot.extend(read_kind(DeviceKind::Camera, debug));
+  pub(super) fn read_snapshot(_debug: bool) -> Snapshot {
+    let mut snapshot = read_kind(DeviceKind::Microphone, _debug);
+    snapshot.extend(read_kind(DeviceKind::Camera, _debug));
     snapshot
   }
 }
@@ -482,9 +476,6 @@ pub fn start(app: tauri::AppHandle) {
         let snapshot = registry::read_snapshot(debug);
         let now_ms = started.elapsed().as_millis() as u64;
         for event in tracker.observe(snapshot, now_ms) {
-          if debug {
-            log::info!("[privacy] emit {:?} app={}", event.kinds, event.app);
-          }
           if let Err(err) = app.emit("privacy-state", event) {
             log::warn!("failed to emit privacy-state: {err}");
           }

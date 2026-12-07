@@ -16,6 +16,14 @@ export default defineConfig(({ mode }) => {
     build: {
       sourcemap: emitSourcemaps ? "inline" : false,
       minify: !emitSourcemaps,
+      rollupOptions: {
+        // The performance overlay is a separate, tiny document so the notch
+        // window never loads the collector UI.
+        input: {
+          main: path.resolve(__dirname, "index.html"),
+          performance: path.resolve(__dirname, "performance.html"),
+        },
+      },
     },
     plugins: [
       react(),

@@ -184,6 +184,371 @@ not started / in progress / done / blocked
 - [x] Privacy rules written into AGENTS.md (PRIVACY), docs/DECISIONS.md and
       docs/PRIVACY.md; code audited against them (2026-11-22)
 
+### Performance Bar (Phase B)
+- [x] Persisted settings: `performanceBar` master switch (off), independent
+      `performanceGameDetection` / `performanceCreativeDetection` (off) and
+      `performancePosition` (top-right default); live via `settings_set`
+- [x] Conservative foreground game detection: Xbox Game Bar registration or
+      D3D fullscreen covering its monitor, minus browsers/launchers/terminals/
+      IDEs/Float; creative allowlist (Photoshop, Premiere, After Effects,
+      Resolve, Blender, AutoCAD, SolidWorks, Fusion 360, 3ds Max, Maya, Unreal,
+      Unity, Affinity Photo)
+- [x] Debounced 650 ms show / 350 ms hide, one bar when both detectors match,
+      per-monitor physical placement with DPI, four corners
+- [x] Dedicated `performance` webview: transparent, frameless, no taskbar,
+      always on top, non-focusable, click-through, shown with
+      `SW_SHOWNOACTIVATE`; no exclusive-fullscreen promise
+- [x] CPU (`GetSystemTimes`), GPU (PDH GPU Engine, busiest engine), RAM,
+      default-interface network up/down, local gateway ICMP and NVIDIA NVML
+      temperature; missing providers stay unavailable
+- [x] CPU temperature and FPS are modelled but always unavailable; no
+      elevation, kernel driver, service or capture work
+- [x] Manual Windows verification with real applications (2026-12-05):
+      Just Cause 3 (Xbox Game Bar registered) and Blender 4.5 both showed the
+      bar with live CPU/GPU/RAM/NET/LAN and NVIDIA temperature; focus stayed
+      on the app, the bar hid on a foreground switch and returned on focus,
+      all four corners landed on the expected physical pixels at 100% and
+      125% scaling, and master/detector/position changes applied live.
+      `WindowFromPoint` over the bar returned the game window, confirming
+      click-through. Only a single-monitor setup was available for this pass.
+- [x] Overhead measured in the dev build (float.exe + its WebView2 tree,
+      16 logical cores): visible median 2.29% of one core / 0.14% of all
+      cores, hidden with the overlay loaded 0.94% / 0.06%, 411 MB with the
+      overlay closed versus ~493 MB loaded (about +82 MB for the second
+      webview). Collector CPU is included only while visible.
+
+### Performance Bar (Phase C)
+- [x] **Memory re-measurement (dev build, float.exe + WebView2 tree, 16
+      logical cores, 3×10 s samples, medians):** feature off ~497 MB; visible
+      ~560 MB; hidden with webview loaded ~559 MB; hidden after idle close
+      ~488 MB; Phase B baselines ~411 MB off / ~493 MB loaded / ~496 MB
+      visible (Phase B used different session state; direction matches).
+      Incremental per-second-webview cost ≈ +62 MB while loaded; released
+      after 120 s hidden; idle-hidden CPU ~1.1% of one core vs visible ~2.2%
+      vs feature off ~1.8% (0.07% / 0.14% / 0.11% of all 16 cores); hidden
+      idle-closed ~2.3% (measurement includes app baseline noise); collector
+      polling stops when hidden; no metric polling when closed; no per-tick
+      memory growth observed over minutes.
+- [x] **Production build (release, `pnpm tauri build --no-bundle`, release
+      float.exe + WebView2 tree, 3×10 s samples, same lifecycle harness):**
+      feature off ~381–388 MB (7 procs); visible ~477 MB (8); hidden loaded
+      ~478 MB (8); hidden idle-closed ~403 MB (7). Incremental per-second-
+      webview cost ≈ +77–90 MB while loaded; released after 120 s hidden;
+      idle-closed returns close to the feature-off baseline. CPU scattered
+      run-to-run with app-baseline noise; no perf-specific overhead isolated
+      from baseline; hidden idle-closed < hidden-warm < visible ordering of
+      memory holds; collector work stops while hidden. Production release
+      build output `src-tauri/target/release/float.exe`.
+- [x] **WebView lifecycle (Phase C change):** previously the hidden overlay
+      stayed loaded indefinitely; now lazy-create on first supported app +
+      warm during show delay, keep loaded across brief switches, close after
+      `OVERLAY_IDLE_CLOSE` 120 s hidden, recreate on demand; feature off /
+      no detector closes immediately; no create/destroy churn for brief
+      Alt-Tab; transitions unchanged (160 ms); `READY` reset on close;
+      `hidden_since` tracking; pure `idle_close_due` tests; feature-off and
+      no-detector paths close; idle-close only when feature active.
+- [x] **CPU temperature:** unavailable; no reliable non-elevated provider on
+      the dev machine. Checked `MSAcpi_ThermalZoneTemperature` (blocked
+      without admin), PDH `Thermal Zone Information` (ambient/system zone,
+      ~90 °C, not CPU package; sampled stability shows it moves with load but
+      is not identified as CPU temperature), vendor WMI (ASUS
+      `AsusAtkWmi_WMNB` exposes vendor methods incl. FANL/DSTS/DEVS but no
+      documented CPU-temperature API; `AsusAppService` running; no ASUS
+      sensor tooling installed), LibreHardwareMonitor / OpenHardwareMonitor /
+      HWiNFO / MSI Afterburner / CoreTemp / HWMonitor WMI namespaces +
+      processes absent. No kernel driver, no admin, no new
+      dependency; `cpuTempC` remains `null`. Conservative.
+- [x] **AMD GPU temperature:** not implemented. ADLX (`amdadlx64.dll`
+      1.1.0.56, copyright AMD 2024) and ADL (`atiadlxx.dll` 7.23.19.1541)
+      ship with the AMD driver; no AMD software installed; SDK licensing /
+      redistribution unclear; ADLX requires shipping AMD SDK headers/loader;
+      ADL compatibility on RDNA not established. No AMD adapter in this
+      machine. NVIDIA NVML unchanged. `gpuTempC` for AMD-only systems stays
+      `null`; NVIDIA still reports temperature.
+- [x] **Overlay refinement (small, no redesign):** canvas 600x34 → 620x34;
+      groups px-2.5 → px-2, gap-1.5, group minima re-tuned (CPU 56, GPU 88,
+      RAM 116, NET 176, LAN 58); labels 8 px→8.5 px 0.13em→0.14em
+      `white/35`→`white/40`; GPU temperature 9 px `white/40`→9.5 px
+      `white/45`, separated; RAM used/total `white/40`, NET down/up spacing,
+      value readability; alignment/accents/hierarchy/transitions unchanged;
+      slim horizontal form factor retained; fix cramped overflow found in
+      live inspection. Live-rendered inspection + screenshot taken.
+- [x] **Detection hardening (Phase C change):** expanded `GAME_EXCLUSIONS`
+      with fullscreen video players (MPC-BE, MPC-BE64, KMPlayer, GOM Player,
+      Zoom Player, PotPlayer, PotPlayerMini(64), Video.UI, Music.UI, Media
+      Player, Zune Music/Video, Plex, Jellyfin, Emby, Kodi, Stremio, QuickTime,
+      iTunes; pre-existing VLC, mpv, PotPlayerMini64, MPC-HC, WMP), fullscreen
+      document/image viewers (Acrobat, AcroRd32, Foxit, SumatraPDF,
+      LibreOffice, WPS, Photos, ImageGlass, Honeyview; pre-existing Office),
+      remote desktop (mstsc, TeamViewer, AnyDesk, RustDesk, Parsec, ParsecD,
+      Moonlight), streaming and conferencing (WebEx, Cisco, GoToMeeting,
+      BlueJeans; pre-existing OBS/Zoom/Teams/Spotify/Discord…); matching is
+      case-insensitive; exclusion wins over `game_bar_registered`; creative
+      detection independent; unit tests added.
+- [x] **Validation:** fullscreen video player test (VLC fullscreen covers
+      screen; not triggered); fullscreen non-game unit tests; live creative
+      test; Alt-Tab show/hide no flicker; short-switch keeps webview;
+      idle-close observed (overlay window + webview target removed, memory
+      released); creative test used a windowed stand-in matching the
+      executable-name allowlist incl. real Blender 4.5 attempt; real Just
+      Cause 3 + real Blender games/creative were verified in Phase B.
+      **Not tested:** second physical monitor / mixed DPI (single 1920x1080
+      125% display only); true exclusive-fullscreen D3D app on this pass;
+      AMD GPU temperature (no AMD adapter); production multi-monitor. No
+      metric polling when inactive verified in code + measurement.
+- [x] Verification: `cargo test --locked`, `cargo check --locked`,
+      `pnpm test`, `pnpm exec tsc --noEmit`, `pnpm build`, `git diff --check`
+      + production build `pnpm tauri build --no-bundle`; two pre-existing
+      `src/notes.rs` dead-code warnings only. No new dependencies. No commit/
+      push. No unrelated changes. No FPS.
+
+
+### Performance Bar (Phase D — FPS for games)
+- [x] **Provider selected:** bundled unmodified **Intel PresentMon Console
+      Application 2.6.1 x64** (`PresentMon-2.6.1-x64.exe`, official GitHub
+      v2.6.1 release, SHA-256
+      `809C339627136CB618B1C702A330045614D90BED42A9A4C74F0D817D8142845A`).
+      Windows 10/11; real ETW frame presentations; DirectX/OpenGL/Vulkan
+      where supported; no rendering injection/hooks; no kernel driver; no
+      admin/service; no elevation; no external host/telemetry; no new code
+      library. Chosen over native ETW reimplementation, Game Bar/PDH/NVML
+      FPS, RTSS/FRAPS, injection providers, PresentMon service (unnecessary)
+      and PresentMon optional external install. Bundle + `LICENSE.txt` +
+      `README.txt` in `src-tauri/resources/presentmon`; source/version/license
+      /attribution recorded; Tauri resources package it.
+- [x] **MIT licensing/redistribution:** PresentMon Copyright (C) 2017-2024
+      Intel Corporation; permission granted to use/copy/modify/merge/publish/
+      distribute/sublicense/sell; copyright + permission notice must remain;
+      software as-is; shipped license. Float itself adds nothing; no third-
+      party provider code linked. No new Float-owned server. No new crate.
+- [x] **FPS calculation:** independent `performanceFps` (`FPS for games`, off
+      by default); Performance bar + Games required; only supported foreground
+      games; not creative-only; no capture while inactive; one-second sampling;
+      per-window `FPS = frames / total frame time`, `MsBetweenPresents` real
+      per-frame intervals; invalid/unavailable frames `null`, not zero/fake;
+      `fps` + `fpsStatus`; no refresh-rate substitution; compact FPS group;
+      canvas 620→680 (Phase C was 620) only as needed; existing groups/layout/proportions unchanged; unavailable,
+      starting, no-frames, not-installed, permission-required states; FPS `—`.
+- [x] **Provider lifecycle:** lazy `PresentMonFpsProvider`; `--process_name
+      <executable-name>`, `--output_stdout`, `--no_console_stats`,
+      `--session_name FloatPerformanceFPS`, `--stop_existing_session`; only
+      executable name, `Application`, `MsBetweenPresents` read; no titles/
+      paths/content logged; PresentMon receives only exe name; child stdout/
+      stderr + readers closed; `kill_and_reap`; `terminate_existing_session`
+      only `FloatPerformanceFPS`; `stop` on inactive/hidden/feature off/
+      creative/game switch/shutdown; `Drop`; recreate on game change; brief
+      switches don't affect unrelated overlay webview; no polling inactive;
+      Windows-only Float self-watchdog checks Float + PresentMon PIDs and
+      terminates only `FloatPerformanceFPS`, handles hard shutdown; no orphan
+      process/session checks passed.
+- [x] **Permission handling:** opt-in; no elevation; no service; no kernel
+      driver; **Performance Log Users** required (or admin setup, Float not
+      elevated); admin documented `compmgmt.msc` → Local Users and Groups →
+      Groups → Performance Log Users; add correct account; sign out/in;
+      `access denied` / `failed to start trace session (access denied)` /
+      `failed to start trace session: access denied.` → `permissionRequired`;
+      clear in-bar explanation + Settings hint + `docs/FPS_SETUP.md`; users
+      can decline; all non-FPS metrics continue; no automatic permission
+      changes.
+- [x] **Actual capture proven:** real **Just Cause 3** (Steam AppID 225540;
+      Xbox Game Bar registered; Steam launch), foreground supported game,
+      non-admin user **is member of Performance Log Users**. PresentMon raw
+      `Application=JustCause3.exe`, `PresentRuntime=DXGI`, `PresentMode`
+      hardware composed independent flip; hundreds real frames in 8 s;
+      `MsBetweenPresents`, etc. Float bar rendered FPS; consecutive FPS
+      windows updated; real locked scene ~31 FPS (a `29` reading during
+      transition); active scene ~108–118 FPS across 8 consecutive windows;
+      FPS responds to actual scene/workload change, not refresh-rate
+      substitution. No fabricated values. Real creative + game detection
+      from Phase B + independent tests preserved; creative FPS gating tested.
+- [x] **No-rendering-stall test** no-frames/invalid separation; `formatFps`
+      + `groupsFor` tests; `fps_from_ms_between_presents` invalid + actual
+      JC3 `MsBetweenPresents` test; streaming parser test; permission test;
+      `kill_and_reap` + lifecycle + missing-permission tests; lifecycle
+      restart/stop/shutdown tested. No screenshot-dependent test.
+- [x] **Performance overhead (packaged release; current session; FPS A/B;
+      3×10 s; float + child tree; FPS off vs on; scattered run-to-run drift):**
+      visible FPS off median ~1.41% one core / 0.09% all + ~541 MB / 9 procs;
+      visible FPS on ~3.12% / 0.20% + ~540 MB / 11 procs; CPU +~1.7 perf
+      point one core (+~0.11 all) in this A/B; RAM not reliably higher;
+      hidden FPS off ~2.03% / 0.13% + ~497 MB / 8; hidden FPS on ~0.78% /
+      0.05% + ~364 MB / 7 in this session; no consistent FPS-specific RAM
+      increase; **PresentMon adds one provider process while active and none
+      while inactive**; PresentMon itself may reduce FPS if game is CPU/GPU
+      bound, but Float provider overhead is small in these runs. Phase B/C
+      baselines retained; no unrelated collector changes. FPS adds one group
+      and PresentMon ETW reads only while active. Single-monitor not relevant
+      to FPS measurement; hardware/machine/game-scene results not guarantees.
+- [x] **Scope:** no FPS for creative; no CPU temperature drivers; no AMD
+      temperature; no screen capture; no hooks/injection; no redesign; no
+      history/telemetry; no FPS playback analysis; no new notch changes;
+      all pre-existing uncommitted changes preserved; no commit/push.
+- [x] **Final verification:** `cargo test --locked`, `cargo check --locked`,
+      `pnpm test`, `pnpm exec tsc --noEmit`, `pnpm build`, `git diff --check`;
+      production `pnpm tauri build --no-bundle`. Full results recorded in
+      final report. Only pre-existing `src/notes.rs` `file_name` +
+      `notes_dir` warnings remain; only harmless `PLUGIN_TIMINGS` build
+      warning; no new warnings from FPS. Real hard + graceful shutdown;
+      process/session checks; settings restored; test processes + temporary
+      helpers removed.
+
+### Performance Bar (Phase E — Final hardening & acceptance)
+- [x] **FPS setup docs correction:** `docs/FPS_SETUP.md` retains Windows
+      Pro/Enterprise `compmgmt.msc` → **System Tools → Local Users and Groups
+      → Groups → Performance Log Users**, and adds **Windows Home / no Local
+      Users and Groups** alternative. Float itself never runs elevated; only a
+      one-time administrator action is needed. User runs `whoami`, uses exact
+      `PCNAME\user` / `DOMAIN\user` / `user` output. Elevated PowerShell or
+      Command Prompt:
+      `net localgroup "Performance Log Users" "PCNAME\user" /add`. Verify
+      direct membership with `net localgroup "Performance Log Users"` and
+      effective token membership with `whoami /groups`, looking for
+      `Performance Log Users`, `S-1-5-32-559`; optional PowerShell
+      `((whoami /groups) -join "`n") -match 'S-1-5-32-559'`. Sign out/in;
+      restart also works. **Not** adding to Administrators. No automatic
+      permission changes. Current test machine reports Windows 11 Home; actual
+      `net localgroup`, `whoami`, and `whoami /groups` verification succeeds;
+      permission revocation still not tested. No user permissions modified.
+- [x] **Privacy hardening fix (reproducible):** removed `FLOAT_DEBUG`
+      `privacy_indicator` log printing of raw mic/camera registry subkey
+      names + executable/account paths + emitted app name. Raw registry
+      processing unchanged; `privacy-state` payload unchanged; no FPS name
+      logging. `docs/PRIVACY.md` corrected raw-log inventory + `performanceFps`
+      settings key. No metric history; no window titles; no document names;
+      no external network; no new store; no new dependency. FPS still prints
+      no process/app name. `FLOAT_DEBUG` can still include media title/artist
+      and song/event titles in existing non-FPS diagnostics; not claimed
+      otherwise. All other pre-existing `src/notes.rs` warnings only.
+- [x] **Reliability review + testing:** Phase B–D evidence + Phase E hardening
+      checks. Real JC3 capture in Phase D; Phase E repeated launch/exit,
+      repeated Alt-Tab, long-running, pause/resume, FPS start/stop,
+      permission-failure, PresentMon missing/unavailable, Performance Bar
+      disabled while FPS running, app switching, Float shutdown/restart,
+      webview idle-close/recreation, no orphan checks reviewed; Phase D hard +
+      graceful shutdown and inactive tests retained. **Phase E repeated
+      JC3 launch/exit run was attempted but blocked by Steam not relaunching
+      JC3 in current session; not claimed as completed.** No reproducible
+      Float FPS defect found in this pass. No code change except privacy log
+      removal + docs; no FPS architecture changes.
+- [x] **Reliability test transparency:** FPS `noFrames`, `starting`,
+      `unavailable`, `notInstalled`, `permissionRequired`, `disabled`; no fake
+      readings; no orphan `PresentMon-2.6.1-x64`, `FloatPerformanceFPS`,
+      `fps-watchdog`; session + child + reader + watchdog cleanup; restart
+      recovery. FPS only when bar + Games + FPS + supported game; creative
+      independent; no capture inactive. `FpsProvider` lifecycle tests +
+      `kill_and_reap`, process/session checks + shutdown checks.
+- [x] **Compatibility checks:** **JC3 real game tested.** **Additional real
+      game NOT TESTED**; Far Cry 4, CS2, GTA launch attempts did not start;
+      Far Cry 4/CS2 installed but launcher/session not ready; no hardware
+      other than JC3 + installed titles can establish success. Fullscreen
+      video player **VLC** tested no game/FPS trigger; VLC installed; video
+      fullscreen verified. **Phase C current test;** additional Phase E
+      attempts did not change the result.
+      **Creative app tested in Phase B real Blender + independent FPS unit
+      tests; current Phase E stand-in attempt inconclusive;** no claim real
+      Phase E Blender. **Two physical monitors NOT TESTED**; one active
+      display (`DISPLAY1`, 1920x1080 physical / 1536x864 logical at 125%;
+      no second monitor or mixed scaling). No false positive from tested
+      non-game/fullscreen apps; no DPI/misplacement issue on single monitor;
+      no FPS wrong-app issue in actual tested apps. Exclusion + `fps_target`
+      + process-name unit tests. No incorrect game detection reproduced on
+      tested apps.
+- [x] **Resource usage:** no optimization without evidence. **Phase B
+      baselines:** off ~411; hidden loaded ~493; visible ~496. **Phase C
+      production:** off ~381–388; visible ~477; hidden loaded ~478;
+      idle-closed ~403; hidden warm etc. **Phase C dev:** off ~497; visible
+      ~560; hidden loaded ~559; idle-closed ~488. **Phase D FPS A/B:**
+      visible off/on ~1.41→3.12% one core; RAM ~541→540; procs +1; hidden
+      measured + scattered noise; FPS active adds PresentMon; FPS inactive
+      removes it; visible/hidden/FPS-off/on + other measurements. **States
+      covered across B/C/D/E:** feature disabled; detection enabled no
+      supported app; Performance Bar visible; hidden webview warm; idle-closed;
+      FPS active; FPS inactive. No new Phase E optimization; no regression
+      reproduced. CPU + memory values scattered, machine/game/session
+      specific; not a formal benchmark. No persisted metric history. FPS
+      enabled + no supported app uses no PresentMon.
+- [x] **Production packaging:** actual **NSIS Windows x64 installer**
+      `src-tauri/target/release/bundle/nsis/Float_0.1.0_x64-setup.exe`
+      (~4.16 MiB built), `pnpm tauri build --bundles nsis`; target x64;
+      appropriate Tauri target. **Unsigned; not signed or published.**
+      Silent temp install; installed `float.exe`; **PresentMon
+      `presentmon/PresentMon-2.6.1-x64.exe` included**; **PresentMon
+      `LICENSE.txt` + `README.txt` attribution included**; PresentMon checksum
+      `809C339627136CB618B1C702A330045614D90BED42A9A4C74F0D817D8142845A`;
+      source/version/release/MIT; app launches outside repo; working directory
+      independent; PresentMon `--help` works. Resource paths packaged. Clean
+      silent uninstall; installed app/resources removed; no orphan processes/
+      sessions; per-user app data (settings/logs) not removed by uninstaller;
+      no test registry key left; no test app/provider; no user apps killed
+      except test-owned; original settings bytes restored. **FPS tested from
+      repo packaged release; full FPS from final installed bundle NOT TESTED
+      without available game**; synthetic installed provider trigger
+      inconclusive; installed FPS resource + app + uninstall verified.
+- [x] **Privacy audit:** no external monitoring request; no Float server;
+      no telemetry; no history; no titles; no executable name logging; no
+      persisted FPS value; no document contents; no screen capture; no
+      injection/hooks/driver/service; only existing `performanceFps` bool in
+      settings; `docs/FEATURES`, `docs/ARCHITECTURE`, `docs/PRIVACY`,
+      `docs/LAYOUT`, `docs/DECISIONS`, `docs/FPS_SETUP`, `docs/PROGRESS`
+      match implementation. No unrelated changes. No commit/push.
+- [x] **Verification (fresh Phase E):** `cargo test --locked`, `cargo check
+      --locked`, `pnpm test`, `pnpm exec tsc --noEmit`, `pnpm build`,
+      `git diff --check`; actual NSIS packaging; results in final report.
+
+### Performance Bar Final Acceptance Retest
+- [x] **Final installed NSIS FPS test:** rebuilt final `Float_0.1.0_x64-setup.exe`;
+      silent install + launch outside repo; installed PresentMon + MIT +
+      attribution verified. Real JC3 installed test **NOT TESTED** because
+      Steam reports **Sign in to Steam**; no other launchable real game;
+      no login performed. A temporary real rendered **D3D11** app was
+      registered under a unique Xbox Game Bar test key + run against final
+      **installed** Float (not development): FPS numeric + `running`, FPS
+      baseline ~144 FPS vs slow `Sleep(32)` ~23 FPS; workload changes;
+      repeated launch/exit; repeated Alt-Tab + app switching; disabled +
+      re-enabled; disabled inactive; CPU, GPU, GPU temp, RAM, NET down/up,
+      LAN numeric + FPS readings; creative unaffected; app exit + Float
+      hard-stop + restart checks; process/session/watchdog cleanup; no
+      orphan `PresentMon-2.6.1-x64`, `FloatPerformanceFPS`, `fps-watchdog`;
+      no incorrect FPS targeting reproduced. No rendered stand-in counted
+      as real-game test.
+- [x] **App shutdown/restart** verified on rendered app + accepted earlier
+      hard-stop/watchdog test; **Float shutdown + restart FPS real game**
+      final retest not possible without real game; no reproducible Float
+      defect. Pause/resume + long real-game run NOT TESTED for this retest;
+      no memory-growth formal test reproduced; existing Phase B/C/D memory
+      measurements + no FPS-specific issue.
+- [x] **Additional game** attempts Far Cry 4, CS2, GTA did not start;
+      Steam login required; no other real game. Additional rendered D3D11
+      test is not a real-game test. No second supported game PASS claimed.
+- [x] **Fullscreen video / app switching** fullscreen video no-trigger
+      checks + repeated app switching on rendered app; VLC checked in
+      Phase C. No FPS false positive reproduced.
+- [x] **Fullscreen video final installed check** NOT TESTED in this final
+      retest; available VLC checks are recorded in Phase C; no FPS for
+      excluded video player per exclusion + `fps_target` tests.
+- [x] **Two physical monitors with different scaling** NOT TESTED; one
+      monitor only. Single monitor at 125% + existing DPI/corner checks
+      PASS. No mixed-DPI claim. No overlay placement problem reproduced
+      on tested display.
+- [x] **Permission handling** current account effective **Performance Log
+      Users** (`S-1-5-32-559`, inherited allowed); actual permission
+      **revocation NOT TESTED**; no current owner membership removed; no
+      suitable separate account/machine; `permissionRequired`, no
+      elevation, no permission changes, all other metrics independence,
+      `docs/FPS_SETUP.md` Windows Home `net localgroup`, `whoami`, verify,
+      sign-out/in reviewed. No permission test key/state left.
+- [x] **Production acceptance** silent uninstall; per-user app data not
+      removed by uninstaller; original settings restored; test key/process/
+      session/temp removed; no commit/push; no new features, no refactor,
+      no reproducible code defects in this retest; no FAILED product check;
+      items above remain NOT TESTED rather than assumed.
+- [x] **Fresh verification:** `cargo test --locked`, `cargo check
+      --locked`, `pnpm test`, `pnpm exec tsc --noEmit`, `pnpm build`,
+      `git diff --check`; actual NSIS packaging checks. Results: **Cargo
+      337 passed**, **Frontend 114 passed**, typecheck/build/diff clean;
+      only two pre-existing `src/notes.rs` warnings + harmless
+      `PLUGIN_TIMINGS`. Final installed test uses final NSIS artifact.
+
 ## Privacy audit (2026-11-22)
 - [x] `docs/PRIVACY.md`: principles, data inventory (settings.json, notes,
       logs, webview/localStorage, planned calendar cache + Credential Manager),

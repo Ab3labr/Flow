@@ -77,6 +77,16 @@ so it is typically 152–292 x 48; see docs/ARCHITECTURE.md.
   times/countdowns are tabular. Leading 20x20 radius 6; timer ring 14px.
 - Equalizer bars: w-2px, activity colour (pink for music), gap 2px, h-3.
 
+- Performance Bar: overlay window max 680x34 logical (transparent, the bar is
+  `w-max` and anchored to one corner), 14 px monitor margin, 9 px radius,
+  `bg-[#070d12]/92`, hairline `white/[0.08]`, 34 px tall groups with px-2,
+  1 px separators, 3 px accent dot, 8.5 px uppercase label at 0.14em in
+  `white/40`, 12 px tabular values. Group minima: CPU 56, GPU 88, RAM 116,
+  NET 176, LAN 58, FPS 54. GPU temperature 9.5 px `white/45`; RAM used/total
+  9 px `white/40`; NET down/up 11 px; FPS uses integer rounded readings;
+  show/hide: 160 ms opacity + 4 px slide + 0.985 scale. Existing groups and
+  slim form factor unchanged; canvas widened 620→680 only to fit optional FPS.
+
 ## Spacing rhythm
 - Panel padding 10px; section gaps mt-1.5 (6px), mt-2 (8px), mt-2.5 (10px),
   mt-3 (12px); card inner padding mostly p-2.5 (10px) or px-3 pt-2.5.

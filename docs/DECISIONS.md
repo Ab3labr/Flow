@@ -70,6 +70,109 @@ Mic/camera indicator
 - `compactPrivacy` defaults on, follows the `compactBar` master toggle, and is
   suppressed while the full panel is open.
 
+## Performance Bar decisions
+
+- The bar is a separate runtime-created webview labelled `performance`, not part
+  of the notch: it is transparent, frameless, skip-taskbar, always-on-top,
+  non-focusable and click-through, and is shown with
+  `ShowWindow(SW_SHOWNOACTIVATE)` / `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)`
+  so a game keeps focus. It is hidden with `SW_HIDE`; true exclusive fullscreen
+  is not promised.
+- Detection is conservative and local: an Xbox Game Bar registered executable
+  OR a D3D-fullscreen window that covers its monitor, minus browsers, launchers,
+  terminals, IDEs, Float and common non-games. Creative apps come from a small
+  data-driven executable allowlist. Only the foreground app is probed, window
+  titles are never read, and names/paths stay in memory.
+- Visibility uses a pure debounced state machine (650 ms show, 350 ms hide).
+  Metric collection, the PDH query and NVML are created only while visible and
+  dropped when hidden; detection polls at 4 Hz. The hidden webview itself is
+  released after `OVERLAY_IDLE_CLOSE` (120 s) without activity; overlay
+  creation is lazy on first need, avoiding churn across brief app switches.
+  Phase C measurements (dev build, float.exe + WebView2 tree, 16 logical
+  cores): with the overlay loaded but hidden ~559 MB, hidden after idle close
+  ~488 MB, visible ~560 MB, feature off ~497 MB; overlay retained cost
+  ≈ +62 MB while loaded, released after 2 minutes. Production release:
+  feature off ~381–388 MB, visible ~477 MB, hidden loaded ~478 MB, hidden
+  idle-closed ~403 MB; +≈77–90 MB while loaded, released after 2 minutes;
+  baseline drift ±8 MB; CPU scattered. Webview creation pays a
+  short reload on return; smooth hide/show transitions are unaffected.
+- CPU uses `GetSystemTimes` deltas (the first sample only primes the baseline),
+  GPU uses PDH GPU Engine counters with the busiest engine as the headline,
+  RAM uses `GlobalMemoryStatusEx`, network uses interface octet deltas on the
+  active default-route interface (counter resets become unavailable), gateway
+  latency uses local ICMP every 5 s, and NVIDIA temperature uses a dynamically
+  loaded `nvml.dll`. Missing providers return `null` and the frontend hides the
+  group.
+- CPU temperature is represented as `null`. FPS was separately implemented in
+  Phase D and is inactive by default; it does not weaken this baseline. No
+  CPU-temperature elevation, kernel driver, service, or external host is used.
+- The four settings live on the existing `NotchSettings`, so the normal atomic
+  save/migration path is reused and every change applies live. The overlay is a
+  fixed 680x34 logical transparent canvas (the bar itself is `w-max` and
+  anchored to the chosen corner) so adding/removing metric groups never resizes
+  the native window or steals focus.
+- Phase C detection hardening: fullscreen video players (VLC, mpv, PotPlayer,
+  MPC-HC/BE, KMPlayer, Media Player, Plex, Jellyfin, Emby, Kodi, Stremio,
+  QuickTime, iTunes, Photos…), fullscreen document/image viewers (Acrobat,
+  Foxit, SumatraPDF, LibreOffice, Photos…), presentation/office, remote
+  desktop (RDP, TeamViewer, AnyDesk, RustDesk, Parsec, Moonlight…), streaming
+  and conferencing apps are on the non-game exclusion list, even when a Game
+  Bar registration or D3D fullscreen would otherwise match. Creative detection
+  is unaffected.
+- CPU temperature investigation (non-elevated, no driver installation):
+  Windows `MSAcpi_ThermalZoneTemperature` needs admin; PDH `Thermal Zone
+  Information` exposes only an ambient/system ACPI zone that does not track
+  CPU package temperature; vendor WMI on ASUS (`AsusAtkWmi_WMNB`) exposes
+  vendor methods (FANL / DSTS / DEVS …) but no documented CPU-temperature
+  API; no ASUS sensor tooling; no LibreHardwareMonitor / OpenHardwareMonitor /
+  HWiNFO / Afterburner namespaces; no other trustworthy user-mode provider
+  on this machine. `cpuTempC` stays `null`. The ACPI thermal-zone temperature
+  is deliberately NOT shown as CPU temperature.
+- AMD GPU temperature investigation: `amdadlx64.dll` (ADLX) and `atiadlxx.dll`
+  (ADL) ship with the driver; no AMD software installed. ADLX SDK licensing
+  and redistribution terms and ADL-on-RDNA compatibility are not clear; ADLX
+  requires bundling AMD SDK headers/loader. Nothing implemented; no AMD
+  adapter on this machine anyway. NVIDIA NVML path unchanged.
+- Phase C overlay polish (no redesign): 600x34 → 620x34 canvas; groups px-2.5
+  → px-2 with 1.5 gap; labels 8 px → 8.5 px at 0.14em in `white/40`; GPU
+  temperature 9 px `white/40` → 9.5 px `white/45` with wider separation;
+  RAM used/total slightly wider; NET down/up arrow/rate spacing; values,
+  hierarchy, 12 px readings, accent dots, transitions (160 ms, restrained
+  slide/scale), slim 34 px height, proportions and positioning unchanged.
+- Phase D FPS provider: optional independent `performanceFps`, off by default;
+  FPS only for supported foreground games when Games + Performance bar are on;
+  not creative. **Official Intel PresentMon Console Application 2.6.1 x64**
+  (`PresentMon-2.6.1-x64.exe`), **MIT License**, source
+  `https://github.com/GameTechDev/PresentMon`, release v2.6.1; shipped
+  unmodified in `src-tauri/resources/presentmon`, license + attribution +
+  SHA-256 + version. Chosen because it uses Windows ETW frame-presentation
+  events on DirectX/OpenGL/Vulkan, Windows 10/11, real per-frame data, no
+  rendering-API injection/hooks, no kernel driver, no admin service, no
+  elevation, no external host, no new code library, no telemetry. Simplest
+  maintainable approach is a short-lived per-session console child reading
+  `MsBetweenPresents`, filtering `Application` by exe name (no titles), with
+  `MsBetweenPresents` frame-time aggregation FPS = frames / total time per
+  sampling window (1 s); invalid/unavailable values are `null`, never refresh
+  rate/fabrication. PresentMon FPS tracks presents, not rendered-vs-displayed
+  refresh; output disabled tracking not required. Lifecycle: lazy start; stop
+  on inactive/hidden/feature off/creative-only; kill+reap; readers closed;
+  `terminate_existing_session`; unique `FloatPerformanceFPS`; `Drop`; shutdown;
+  restart on app switch; no create/destroy churn beyond provider lifecycle;
+  Windows-only Float self-watchdog kills only Float-owned PresentMon PID +
+  FloatPerformanceFPS when Float/PresentMon exits; `--stop_existing_session`
+  on startup recovery only targets `FloatPerformanceFPS`. No orphaned process/
+  session in normal + hard-shutdown checks. `fps`, `fpsStatus`, permission/
+  unavailable/starting/no-frames/not-installed states; compact FPS group;
+  canvas 620→680 only as necessary; no change to existing metrics/notch.
+- FPS permissions: PresentMon needs **Performance Log Users** membership (or
+  admin, which Float does not use); admin adds user account; sign out/in; no
+  automatic elevation/service; `access denied` / `failed to start trace
+  session (access denied)` maps to `permissionRequired`; `docs/FPS_SETUP.md`;
+  decline FPS; all other metrics remain. No admin requirement for Float base.
+- Phase D does not add CPU temperature drivers, AMD temperature, screen
+  capture, FPS hooks, FPS for creative apps, history, telemetry, network, or
+  dependencies; no unrelated changes.
+
 ## Privacy decisions (permanent owner decision)
 
 - Free, easy to use and private forever. No Float-owned server or database,

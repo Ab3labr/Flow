@@ -8,12 +8,13 @@ mod power;
 mod privacy_indicator;
 mod timer;
 mod notes;
+pub mod performance;
 mod triggers;
 mod window_mode;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-  tauri::Builder::default()
+  let result = tauri::Builder::default()
     .invoke_handler(tauri::generate_handler![
       settings_get,
       settings_set,
@@ -41,7 +42,9 @@ pub fn run() {
       notes::notes_folder_path,
       notes::notes_reveal,
       hotkeys_status,
-      fullscreen_active
+      fullscreen_active,
+      performance::performance_snapshot,
+      performance::performance_ready
     ])
     .plugin(tauri_plugin_notification::init())
     .setup(|app| {
@@ -175,6 +178,10 @@ pub fn run() {
       // silent baseline and no audio/video device is ever opened.
       privacy_indicator::start(app.handle().clone());
 
+      // Performance Bar: detection runs at a low rate but the metric collectors
+      // and the overlay webview only exist while the bar is visible.
+      performance::start(app.handle().clone());
+
       // Rebindable global hotkeys are registered on the keyboard-hook message
       // thread below. They call the media/state code paths in Rust directly
       // (no simulated keys).
@@ -191,8 +198,22 @@ pub fn run() {
 
       Ok(())
     })
-    .run(tauri::generate_context!())
-    .expect("error while building tauri application");
+    .build(tauri::generate_context!());
+
+  match result {
+    Ok(app) => {
+      let resource_dir = app.path().resource_dir().ok();
+      app.run(move |_, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+          performance::shutdown(resource_dir.clone());
+        }
+      });
+    }
+    Err(error) => {
+      log::error!("Float failed to start: {error}");
+      std::process::exit(1);
+    }
+  }
 }
 
 mod settings {
@@ -277,6 +298,21 @@ mod settings {
     /// Last edit timestamp for `notes_last_id`.
     #[serde(default)]
     pub notes_last_edited_ms: u64,
+    /// Performance Bar master switch (off by default).
+    #[serde(default)]
+    pub performance_bar: bool,
+    /// Foreground game detection (conservative, local only).
+    #[serde(default)]
+    pub performance_game_detection: bool,
+    /// Foreground creative-application detection (local allowlist).
+    #[serde(default)]
+    pub performance_creative_detection: bool,
+    /// Optional FPS for supported foreground games (PresentMon; no elevation).
+    #[serde(default)]
+    pub performance_fps: bool,
+    /// Overlay corner; unknown values fall back to top-right.
+    #[serde(default)]
+    pub performance_position: crate::performance::OverlayPosition,
   }
 
   /// Must agree with the serde defaults above: `#[derive(Default)]` would turn
@@ -304,6 +340,11 @@ mod settings {
         notes_new_after_minutes: default_notes_new_after_minutes(),
         notes_last_id: None,
         notes_last_edited_ms: 0,
+        performance_bar: false,
+        performance_game_detection: false,
+        performance_creative_detection: false,
+        performance_fps: false,
+        performance_position: crate::performance::OverlayPosition::TopRight,
       }
     }
   }
@@ -384,6 +425,11 @@ mod settings {
     read_live(|notch| notch.hotkeys_enabled)
   }
 
+  /// Live Performance Bar settings, read by the detection thread each tick.
+  pub fn performance_settings() -> crate::performance::PerformanceSettings {
+    read_live(crate::performance::PerformanceSettings::from_notch)
+  }
+
   pub fn set_live(notch: &NotchSettings) {
     let mut guard = match LIVE.write() {
       Ok(guard) => guard,
@@ -437,7 +483,12 @@ mod settings {
       "hotkeyPrev": "Alt+Z",
       "notesNewAfterMinutes": 720,
       "notesLastId": null,
-      "notesLastEditedMs": 0
+      "notesLastEditedMs": 0,
+      "performanceBar": false,
+      "performanceGameDetection": false,
+      "performanceCreativeDetection": false,
+      "performanceFps": false,
+      "performancePosition": "topRight"
     },
     "notesFolder": null,
     "calendarAccounts": [],

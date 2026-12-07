@@ -238,6 +238,40 @@ signal, so it never emits; no battery or unknown AC resets the baseline
 silently. `FLOAT_DEBUG=1` logs a timestamp/delta for change detection and
 emission (and sets `window.FLOAT_DEBUG` so the webview logs its own stages).
 
+### Performance Bar (Phases B–E)
+`src-tauri/src/performance/` holds `detection.rs` (pure game/creative
+decisions + debounced visibility, plus the Windows foreground probe),
+`metrics.rs` (pure CPU/RAM/network/GPU calculations, plus the Windows collector),
+`fps.rs` (optional PresentMon provider + pure FPS/CSV/lifecycle + shutdown),
+and `overlay.rs` (pure DPI/corner geometry and the persisted `OverlayPosition`).
+A single `float-performance` thread polls detection at 4 Hz. The dedicated
+`performance` webview (`performance.html`, transparent/frameless/click-through/
+non-focusable) is created lazily when a supported app first appears, warmed
+during the 650 ms show delay, kept loaded across brief app switches, and after
+120 s hidden (`OVERLAY_IDLE_CLOSE`) closed with `window.close()` to release
+the second WebView; it is recreated on demand. Switching the feature or both
+detectors off closes it immediately. When the
+debounced state becomes visible it places the window on the foreground app's
+monitor, primes the collectors, and emits `performance-metrics` at 1 Hz. Hiding
+emits `performance-visibility`, waits for the frontend exit animation, then
+calls `SW_HIDE`; the collector, PDH query and NVML handle are dropped; hidden
+detection itself keeps polling at 4 Hz so the bar can reappear, but no metric
+collection happens. `performance_snapshot` lets a newly loaded webview
+recover current state. Missing providers emit `null`; the frontend
+(`src/performance/`) omits those groups.
+Optional FPS (`performanceFps`, off by default; Games + supported foreground
+game only, not creative) uses `fps::PresentMonFpsProvider`, a bundled MIT
+PresentMon console child with unique `FloatPerformanceFPS` ETW session;
+`MsBetweenPresents` per-frame intervals are filtered by executable name (no
+titles/paths logged) and aggregated once per second. `fps` + `fpsStatus` are
+numeric/status-only. Provider starts only when FPS is active; stop kills/reaps
+PresentMon, terminates only `FloatPerformanceFPS`, closes readers, recreates
+on game switch; feature off/hidden/inactive/drop/shutdown stops it; a
+Windows-only Float self-watchdog handles hard shutdown. No admin/injection/
+hook/driver/service/network; `Performance Log Users` permission can be granted
+by an admin (`docs/FPS_SETUP.md`); missing permission/provider/frames leaves
+FPS unavailable without affecting other metrics.
+
 ### Persistence
 `%APPDATA%\Float\settings.json` via `app.path().app_config_dir()`:
 `NotchSettings` fields, `notesFolder`, `calendarAccounts` metadata

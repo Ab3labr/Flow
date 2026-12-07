@@ -10,6 +10,7 @@ import {
 } from "./tauriServices";
 
 export * from "./types";
+export { performanceService } from "./performanceService";
 
 // Settings, now-playing, power and timer events have real implementations so
 // far; the rest stay mock until their phases land.

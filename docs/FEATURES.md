@@ -303,6 +303,57 @@ timer state. Smallest text is 11px.
   `compactCharging`, `compactPrivacy` (Music/Timer/Recording/Charging/
   Mic & camera). Children dim when the master is off; all toggles apply live.
 
+## Performance Bar (Phase B + Phase C + Phase D FPS, real app)
+- Settings section "Performance bar": master "Show over games & creative apps"
+  plus independent "Games" and "Creative apps" children and a Position select
+  (Top left / Top right / Bottom left / Bottom right). Off by default; every
+  change applies live. The note reads "Local detection only. Hardware readings
+  stop while the bar is hidden."
+- A separate transparent, frameless, always-on-top, non-focusable, click-through
+  overlay window appears 14 logical px from the chosen corner of the foreground
+  app's monitor. It never activates the game or app. It is hidden (and its
+  metric collectors dropped) whenever no supported app is in front.
+- The overlay webview is created lazily when a supported app first appears
+  (also started early so it loads during the show delay), stays loaded across
+  brief app switches, and after being hidden for 2 minutes
+  (`OVERLAY_IDLE_CLOSE`) it is closed to release the second WebView's memory;
+  it is recreated on demand when a supported app returns. Feature off or no
+  detector selected closes it immediately. No metric collection runs while
+  hidden or closed.
+- Detection is conservative and foreground-only: a Game Bar registered
+  executable, or a D3D-fullscreen window that covers its monitor, minus
+  browsers, launchers, terminals, IDEs, Float and common non-games. Non-game
+  exclusions cover fullscreen video players (VLC, mpv, PotPlayer, MPC,
+  KMPlayer, Media Player, Plex, Jellyfin, Kodi, Stremio, Photos and others),
+  document/image viewers, presentation and office suites, remote desktop and
+  streaming, and video conferencing; fullscreen slideshows, videos, webcam
+  capture etc. are not games. Creative apps come from the executable allowlist
+  (Photoshop, Premiere Pro, After Effects, Resolve, Blender, AutoCAD,
+  SolidWorks, Fusion 360, 3ds Max, Maya, Unreal Editor, Unity, Affinity
+  Photo). Game detection and creative detection are independent. Titles/
+  document names are never read. Games remain playing unaffected; the bar is
+  click-through and shown without activation.
+  **FPS for games** optional independent child (`performanceFps`, off by
+  default). Requires Performance bar + Games + supported foreground game;
+  created only while FPS needs to run, sampled at 1 Hz, stopped/recreated on
+  game switch, hidden, inactive, feature off; not started for creative-only
+  apps. Bundled **PresentMon 2.6.1** (MIT, no injection/hooks, no elevation,
+  no admin/service/driver, no internet) reads real per-frame presentation
+  times; FPS is calculated per sampling window, `null`/unavailable when no
+  real frames or permissions. Permission `Performance Log Users` setup in
+  `docs/FPS_SETUP.md`; no titles; no other metric depends on FPS. FPS group
+  is shown only when a real reading or provider status needs explanation.
+- Bar groups appear only when available: CPU %, GPU % (headline busiest engine)
+  with NVIDIA °C when NVML exposes it, RAM % and used/total, NET down/up,
+  LAN gateway latency, and optional FPS for games. Missing providers hide
+  their group instead of showing 0. **CPU temperature remains unimplemented
+  and is never fabricated; AMD temperature is not implemented; no FPS
+  rendering hooks; no screen capture.**
+- Show delay 650 ms, hide delay 350 ms; one bar when both detectors match.
+  Show/hide animates 160 ms (opacity plus 4 px slide, reduced-motion safe);
+  positioning re-anchors live and hides/shows do not flicker across short
+  Alt-Tab switches.
+
 ## Meeting links
 `getMeetingProvider` scans `location + description` for
 `meet.google.com`→Google Meet, `zoom.us`→Zoom,

@@ -51,5 +51,13 @@ windows = { version = "0.62", features = [
   "Win32_System_Diagnostics_Debug",
   # Phase 5 notes: GetLocalTime for local-time note file names.
   "Win32_System_SystemInformation",
+  # Performance Bar: PDH GPU counters, IP Helper route/octet tables, ICMP
+  # gateway probe, dynamically loaded NVML and D3D-fullscreen detection.
+  "Win32_System_Performance",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_Shell",
 ] }
 trash = "5.4.0"
