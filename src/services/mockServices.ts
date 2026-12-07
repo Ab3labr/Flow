@@ -3,13 +3,16 @@ import {
   type CalendarAccount,
   type CalendarEvent,
   type CalendarProvider,
+  type CalendarReminder,
+  type CalendarSnapshot,
+  type LocalEventDraft,
   type Note,
   type NotchSettings,
   type PowerState,
   type PrivacyState,
   type TimerSnapshot,
   type Track,
-} from "./types";
+} from "./types.ts";
 
 const tracks: Track[] = [
   {
@@ -115,6 +118,30 @@ export const privacyService = {
 };
 
 export const calendarService = {
+  // Phase 6A contract; the browser prototype keeps no canonical store.
+  getState: async (): Promise<CalendarSnapshot> => ({
+    accounts: [],
+    events: [],
+    nextEvent: null,
+    storageErrors: [],
+  }),
+  subscribe:
+    (_listener: (snapshot: CalendarSnapshot) => void): (() => void) =>
+    () => {},
+  subscribeReminder:
+    (_listener: (reminder: CalendarReminder | null) => void): (() => void) =>
+    () => {},
+  refresh: async (): Promise<void> => {},
+  addEvent: async (_draft: LocalEventDraft): Promise<void> => {},
+  updateEvent: async (_id: string, _draft: LocalEventDraft): Promise<void> => {},
+  deleteEvent: async (_id: string): Promise<void> => {},
+  setAccountVisible: async (_id: string, _visible: boolean): Promise<void> => {},
+  setCalendarVisible: async (
+    _accountId: string,
+    _calendarId: string,
+    _visible: boolean,
+  ): Promise<void> => {},
+  join: async (_url: string): Promise<void> => {},
   getDefaultAccounts: () => calendarAccounts.map((account) => ({ ...account })),
   getProviders: () =>
     [

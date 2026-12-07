@@ -1,7 +1,12 @@
 import { Plus } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useState, type KeyboardEvent } from "react";
-import { CalendarAccount, CalendarProvider, noteService, type NotchSettings } from "../services";
+import {
+  noteService,
+  type CalendarProvider,
+  type CalendarSnapshot,
+  type NotchSettings,
+} from "../services";
 import { isMockMode } from "../services/env";
 import {
   formatPressedKey,
@@ -103,28 +108,38 @@ const POSITIONS: { value: OverlayPosition; label: string }[] = [
 
 export function SettingsView({
   settings,
-  accounts,
+  snapshot,
   hotkeyFailures,
   onChange,
   onConnect,
   onToggleAccount,
   onDisconnect,
   onReconnect,
+  onToggleCalendar,
+  onRefresh,
+  realMode = false,
 }: {
   settings: NotchSettings;
-  accounts: CalendarAccount[];
+  snapshot: CalendarSnapshot | null;
   hotkeyFailures: HotkeyFailures;
   onChange: (settings: NotchSettings) => void;
   onConnect: (provider: CalendarProvider) => void;
-  onToggleAccount: (id: string) => void;
-  onDisconnect: (id: string) => void;
-  onReconnect: (id: string) => void;
+  onToggleAccount?: (id: string) => void;
+  onDisconnect?: (id: string) => void;
+  onReconnect?: (id: string) => void;
+  onToggleCalendar: (accountId: string, calendarId: string, visible: boolean) => void;
+  onRefresh: () => void;
+  realMode?: boolean;
 }) {
   const [connectOpen, setConnectOpen] = useState(false);
   const [notesFolder, setNotesFolder] = useState<string | null>(null);
   const [captureErrors, setCaptureErrors] = useState<
     Partial<Record<ShortcutField | "shortcut", string>>
   >({});
+  const accounts = snapshot?.accounts ?? [];
+  const calendarRows = accounts.flatMap((account) =>
+    account.calendars.map((calendar) => ({ account, calendar })),
+  );
   const validation = validateHotkeys(settings);
   const rows: { key: keyof NotchSettings; label: string; demo?: boolean }[] = [
     { key: "topEdge", label: "Open at top edge" },
@@ -458,14 +473,22 @@ export function SettingsView({
           </button>
         </div>
         <div className="space-y-1.5">
-          {accounts.length ? (
-            accounts.map((account) => (
+          {calendarRows.length ? (
+            calendarRows.map(({ account, calendar }) => (
               <CalendarAccountRow
-                key={account.id}
-                account={account}
-                onToggle={() => onToggleAccount(account.id)}
-                onDisconnect={() => onDisconnect(account.id)}
-                onReconnect={() => onReconnect(account.id)}
+                key={`${account.id}-${calendar.id}`}
+                accountId={account.id}
+                calendar={calendar}
+                status={account.status}
+                providerIsLocal={realMode || account.id === "local"}
+                onToggle={() =>
+                  onToggleCalendar(account.id, calendar.id, !calendar.visible)
+                }
+                onDisconnect={() => onDisconnect?.(account.id)}
+                onReconnect={() => {
+                  onReconnect?.(account.id);
+                  onRefresh();
+                }}
               />
             ))
           ) : (
@@ -501,6 +524,7 @@ export function SettingsView({
         accountCount={accounts.length}
         onClose={() => setConnectOpen(false)}
         onConnected={onConnect}
+        realMode={realMode}
       />
     </div>
   );

@@ -1,18 +1,20 @@
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { CalendarDays, Square } from "lucide-react";
+import { Square } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  CalendarAccount,
-  CalendarProvider,
   DEFAULT_NOTCH_SETTINGS,
-  calendarService,
+  calendarReadService,
   mediaService,
   powerService,
   privacyService,
   settingsService,
+  type CalendarEventView,
+  type CalendarProvider,
+  type LocalEventDraft,
   type NotchSettings,
   type Track,
 } from "../services";
+import { buildCalendarActivity, buildReminderActivity } from "../live/calendarActivity";
 import { powerActivity, reducePowerEvent } from "../live/powerActivity";
 import { privacyActivity } from "../live/privacyActivity";
 import { debugLog } from "../services/debugLog";
@@ -39,12 +41,13 @@ import { LIVE_PRIORITIES } from "../live/priorities";
 import type { LiveActivity } from "../live/types";
 import { useLiveActivities } from "../live/useLiveActivities";
 import { useTimer } from "../live/useTimer";
+import { useCalendarEvents, useCalendarReminder } from "../live/useCalendarEvents";
 import { useWindowTransition } from "../live/useWindowTransition";
 import type { Surface, WindowTarget } from "../live/windowTransition";
 import { CalendarView } from "./CalendarView";
 import { CaptureView } from "./CaptureView";
 import { ErrorBoundary } from "./ErrorBoundary";
-import { EventCard, JoinButton } from "./EventCard";
+import { EventCard } from "./EventCard";
 import { MusicCard } from "./MusicCard";
 import { NotesView } from "./NotesView";
 import { useNoteSession } from "./useNoteSession";
@@ -167,15 +170,20 @@ export function Notch() {
     next: null,
     prev: null,
   });
-  const [accounts, setAccounts] = useState<CalendarAccount[]>(calendarService.getDefaultAccounts);
-  const [meetingActivity, setMeetingActivity] = useState<LiveActivity | null>(null);
+  const {
+    snapshot: rawCalendarSnapshot,
+    events: rawCalendarEvents,
+    nextEvent: rawNextEvent,
+    refresh: refreshCalendar,
+  } = useCalendarEvents();
   const [settings, setSettings] = useState<NotchSettings>(DEFAULT_NOTCH_SETTINGS);
+  const reminder = useCalendarReminder(settings.compactBar);
   const [settingsReady, setSettingsReady] = useState(false);
   const hoverTimer = useRef<number | undefined>(undefined);
   const leaveTimer = useRef<number | undefined>(undefined);
   const focusTimer = useRef<number | undefined>(undefined);
   const dissolveTimer = useRef<number | undefined>(undefined);
-  const remindedEvent = useRef<string | null>(null);
+  const reminderEventRef = useRef<CalendarEventView | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const expandedRef = useRef(false);
   const tabRef = useRef<TabId>("home");
@@ -208,11 +216,15 @@ export function Notch() {
   const powerHideTimer = useRef<number | undefined>(undefined);
   const powerVisible = useRef(false);
   const powerStage = useRef({ receivedAt: 0, registeredAt: 0, visibleLogged: false });
-  const visibleAccounts = settings.noCalendars ? [] : accounts;
-  const events = useMemo(
-    () => calendarService.getToday(visibleAccounts),
-    [accounts, settings.noCalendars],
-  );
+  // Demo-only override; real mode never mutates the Rust snapshot.
+  const calendarSnapshot = settings.noCalendars ? null : rawCalendarSnapshot;
+  const events = settings.noCalendars ? [] : rawCalendarEvents;
+  const nextEvent =
+    settings.noCalendars || !settings.upcomingEvent || !rawNextEvent
+      ? null
+      : events.some((event) => event.id === rawNextEvent.id)
+        ? rawNextEvent
+        : null;
   const recordingDisplay = formatElapsed(recordingTime);
   const timerRunning = timer.state === "running";
   const timerActive = timer.state === "running" || timer.state === "paused";
@@ -220,6 +232,29 @@ export function Notch() {
   const timerDisplay = formatTimer(timer.remainingMs);
   const timerProgress = timer.totalMs > 0 ? timer.remainingMs / timer.totalMs : 0;
   const upcomingEvent = settings.upcomingEvent ? events[0] : undefined;
+
+  const joinMeeting = useCallback((url: string | null) => {
+    if (!url) return;
+    void calendarReadService.join(url).catch(() => debugLog("calendar join failed"));
+  }, []);
+  const calendarActivity = useMemo(
+    () => (settings.compactBar ? buildCalendarActivity(nextEvent) : null),
+    [nextEvent, settings.compactBar],
+  );
+  const reminderEvent = reminder
+    ? (events.find((event) => event.id === reminder.eventId) ?? null)
+    : null;
+  reminderEventRef.current = reminderEvent;
+  const joinReminder = useCallback(() => {
+    joinMeeting(reminderEventRef.current?.meetingUrl ?? null);
+  }, [joinMeeting]);
+  const reminderActivity = useMemo(
+    () =>
+      settings.compactBar
+        ? buildReminderActivity(reminder, reminderEvent, joinReminder)
+        : null,
+    [reminder, reminderEvent, joinReminder, settings.compactBar],
+  );
 
   const musicActivity = useMemo<LiveActivity | null>(() => {
     if (!track || !track.isMusicApp || !settings.compactBar || !settings.compactMusic) return null;
@@ -504,12 +539,20 @@ export function Notch() {
   }, [timerDoneActivity, register, remove]);
 
   useEffect(() => {
-    if (!meetingActivity) {
+    if (!calendarActivity) {
+      remove("calendar-upcoming");
+      return;
+    }
+    register(calendarActivity);
+  }, [calendarActivity, register, remove]);
+
+  useEffect(() => {
+    if (!reminderActivity) {
       remove("meeting");
       return;
     }
-    register(meetingActivity);
-  }, [meetingActivity, register, remove]);
+    register(reminderActivity);
+  }, [reminderActivity, register, remove]);
 
   // A transition starts a fresh 4 s slot; percent updates only refresh the
   // visible slot, so they never restart the store's TTL timer.
@@ -790,50 +833,6 @@ export function Notch() {
   }, [recording]);
 
   useEffect(() => {
-    const event = events.find((item) => {
-      const until = item.startsAt - Date.now();
-      return until > 0 && until <= 5 * 60_000 && calendarService.getMeetingProvider(item);
-    });
-    if (!event || remindedEvent.current === event.id) return;
-    remindedEvent.current = event.id;
-    if (!settings.compactBar) return;
-    const provider = calendarService.getMeetingProvider(event);
-    let hideTimer: number | undefined;
-    const showTimer = window.setTimeout(() => {
-      setMeetingActivity({
-        id: "meeting",
-        kind: "meeting",
-        mode: "transient",
-        ttlMs: 6000,
-        priority: LIVE_PRIORITIES.meetingReminder,
-        accent: "#30d158",
-        leading: { type: "icon", name: "meeting" },
-        label: `${event.title} in 5 min`,
-        hover: "none",
-        expandTab: "calendar",
-        render: ({ activity }) => (
-          <>
-            <span className="grid h-5 w-5 shrink-0 place-items-center rounded-[6px] bg-white/10">
-              <CalendarDays className="h-3 w-3 text-white/80" strokeWidth={1.8} />
-            </span>
-            <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-white">
-              {activity.label}
-            </span>
-            <span onClick={(click) => click.stopPropagation()}>
-              <JoinButton provider={provider ?? null} compact />
-            </span>
-          </>
-        ),
-      });
-      hideTimer = window.setTimeout(() => setMeetingActivity(null), 6000);
-    }, 900);
-    return () => {
-      window.clearTimeout(showTimer);
-      if (hideTimer !== undefined) window.clearTimeout(hideTimer);
-    };
-  }, [events, settings.compactBar]);
-
-  useEffect(() => {
     let lastAlt = 0;
     const toggleFromKeyboard = () => {
       if (expandedRef.current) {
@@ -1004,31 +1003,31 @@ export function Notch() {
     void noteSession.startNewNote();
   };
 
-  const connectCalendar = (provider: CalendarProvider) => {
-    setAccounts((current) => {
-      const account = calendarService.createAccount(
-        provider,
-        settings.noCalendars ? 0 : current.length,
-      );
-      return settings.noCalendars ? [account] : [...current, account];
-    });
+  const connectCalendar = (_provider: CalendarProvider) => {
     updateSettings({ ...settingsRef.current, noCalendars: false });
   };
 
-  const toggleCalendar = (id: string) => {
-    setAccounts((current) =>
-      current.map((account) =>
-        account.id === id ? { ...account, visible: !account.visible } : account,
-      ),
-    );
+  const disconnectCalendar = () => {
+    updateSettings({ ...settingsRef.current, noCalendars: true });
   };
 
-  const reconnectCalendar = (id: string) => {
-    setAccounts((current) =>
-      current.map((account) =>
-        account.id === id ? { ...account, status: "synced" as const } : account,
-      ),
-    );
+  const toggleCalendar = (accountId: string, calendarId: string, visible: boolean) => {
+    void calendarReadService.setCalendarVisible(accountId, calendarId, visible);
+  };
+
+  const saveCalendarEvent = (id: string | null, draft: LocalEventDraft) => {
+    const action = id
+      ? calendarReadService.updateEvent(id, draft)
+      : calendarReadService.addEvent(draft);
+    void action.catch(() => debugLog("calendar save failed"));
+  };
+
+  const deleteCalendarEvent = (event: CalendarEventView) => {
+    void calendarReadService.deleteEvent(event.id).catch(() => debugLog("calendar delete failed"));
+  };
+
+  const joinCalendarEvent = (event: CalendarEventView) => {
+    joinMeeting(event.meetingUrl);
   };
 
   const showIdleHome = isMockMode ? !playing && !upcomingEvent : !mediaReady || !realTrack;
@@ -1064,7 +1063,12 @@ export function Notch() {
             exit={{ opacity: 0, width: 0, filter: "blur(5px)" }}
             transition={{ type: "spring", stiffness: 380, damping: 30, mass: 0.9 }}
           >
-            <EventCard event={upcomingEvent} eventCount={events.length} />
+            <EventCard
+              event={upcomingEvent ?? null}
+              eventCount={events.length}
+              onAdd={() => changeTab("calendar")}
+              onJoin={joinCalendarEvent}
+            />
           </motion.div>
         )}
       </AnimatePresence>
@@ -1081,10 +1085,17 @@ export function Notch() {
     calendar: (
       <ErrorBoundary tab="Calendar">
         <CalendarView
-          accounts={visibleAccounts}
+          snapshot={calendarSnapshot}
           events={events}
+          onAdd={() => undefined}
           onConnect={connectCalendar}
-          onReconnect={reconnectCalendar}
+          onEdit={() => undefined}
+          onSave={saveCalendarEvent}
+          onDelete={deleteCalendarEvent}
+          onToggleCalendar={toggleCalendar}
+          onRefresh={() => void refreshCalendar()}
+          onJoin={joinCalendarEvent}
+          realMode={!isMockMode}
         />
       </ErrorBoundary>
     ),
@@ -1123,15 +1134,15 @@ export function Notch() {
       <ErrorBoundary tab="Settings">
         <SettingsView
           settings={settings}
-          accounts={visibleAccounts}
+          snapshot={calendarSnapshot}
           hotkeyFailures={hotkeyFailures}
           onChange={updateSettings}
           onConnect={connectCalendar}
-          onToggleAccount={toggleCalendar}
-          onDisconnect={(id) =>
-            setAccounts((current) => current.filter((account) => account.id !== id))
-          }
-          onReconnect={reconnectCalendar}
+          onDisconnect={disconnectCalendar}
+          onReconnect={() => updateSettings({ ...settingsRef.current, noCalendars: false })}
+          onToggleCalendar={toggleCalendar}
+          onRefresh={() => void refreshCalendar()}
+          realMode={!isMockMode}
         />
       </ErrorBoundary>
     ),

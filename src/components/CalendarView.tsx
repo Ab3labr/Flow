@@ -1,32 +1,76 @@
 import { Plus } from "lucide-react";
 import { useState } from "react";
 import {
-  CalendarAccount,
-  CalendarEvent,
+  formatEventDate,
+  formatEventTime,
+  hasJoinableMeeting,
+  storageErrorCopy,
+} from "../services/calendarFormat";
+import type {
+  CalendarEventView,
   CalendarProvider,
-  calendarService,
-} from "../services";
+  CalendarSnapshot,
+  LocalEventDraft,
+} from "../services/types";
 import { CalendarConnectSheet } from "./CalendarConnect";
+import { CalendarEventEditor } from "./CalendarEventEditor";
 import { JoinButton } from "./EventCard";
 import { PressButton } from "./TopBar";
 
 export function CalendarView({
-  accounts,
+  snapshot,
   events,
+  onAdd,
   onConnect,
-  onReconnect,
+  onEdit,
+  onSave,
+  onDelete,
+  onToggleCalendar,
+  onRefresh,
+  onJoin,
+  onCloseSheet,
+  realMode = false,
 }: {
-  accounts: CalendarAccount[];
-  events: CalendarEvent[];
-  onConnect: (provider: CalendarProvider) => void;
-  onReconnect: (id: string) => void;
+  snapshot: CalendarSnapshot | null;
+  events: CalendarEventView[];
+  onAdd: () => void;
+  onConnect?: (provider: CalendarProvider) => void;
+  onEdit: (event: CalendarEventView) => void;
+  onSave: (id: string | null, draft: LocalEventDraft) => void;
+  onDelete: (event: CalendarEventView) => void;
+  onToggleCalendar: (accountId: string, calendarId: string, visible: boolean) => void;
+  onRefresh: () => void;
+  onJoin: (event: CalendarEventView) => void;
+  onCloseSheet?: () => void;
+  realMode?: boolean;
 }) {
   const [connectOpen, setConnectOpen] = useState(false);
-  const error = accounts.find((account) => account.status === "error");
+  const [editor, setEditor] = useState<{ open: boolean; event: CalendarEventView | null }>({
+    open: false,
+    event: null,
+  });
+  const accounts = snapshot?.accounts ?? [];
+  const errors = snapshot?.storageErrors ?? [];
+  const hasAccounts = accounts.length > 0;
+
+  const closeSheet = () => {
+    setConnectOpen(false);
+    onCloseSheet?.();
+  };
+
+  const openAdd = () => {
+    onAdd();
+    setEditor({ open: true, event: null });
+  };
+
+  const openEdit = (event: CalendarEventView) => {
+    onEdit(event);
+    setEditor({ open: true, event });
+  };
 
   return (
     <div className="relative h-[178px] overflow-hidden">
-      {accounts.length === 0 ? (
+      {!hasAccounts ? (
         <div className="flex h-full flex-col items-center justify-center rounded-[14px] bg-[#121212] text-center">
           <p className="text-[13px] font-semibold text-white">Connect your calendar</p>
           <p className="mt-1 text-[11px] text-white/40">See today’s schedule and meeting links.</p>
@@ -41,68 +85,113 @@ export function CalendarView({
         <>
           <div className="mb-2 flex h-8 items-center justify-between">
             <div>
-              <p className="text-[11px] font-bold tracking-[.04em] text-[#ff453a]">WED, 4 NOV</p>
+              <p className="text-[11px] font-bold tracking-[.04em] text-[#ff453a]">
+                {formatEventDate(Date.now())}
+              </p>
               <p className="text-[13px] font-semibold text-white">Today</p>
             </div>
             <PressButton
-              onClick={() => setConnectOpen(true)}
+              onClick={openAdd}
               className="flex h-6 items-center gap-1 rounded-full bg-[#1c1c1c] px-2 text-[11px] text-white/65 hover:bg-white/15 hover:text-white"
             >
               <Plus className="h-3 w-3" /> Add
             </PressButton>
           </div>
-          {error && (
-            <div className="mb-1.5 flex h-8 items-center justify-between rounded-lg bg-[#121212] px-2.5">
+          {errors.map((error) => (
+            <div
+              key={`${error.code}-${error.fileName}`}
+              className="mb-1.5 flex h-8 shrink-0 items-center justify-between rounded-lg bg-[#121212] px-2.5"
+            >
               <span className="truncate text-[11px] text-[#ff453a]">
-                Couldn't sync {error.name.split(" ")[0]}. Reconnect
+                {storageErrorCopy(error)}
               </span>
               <button
-                onClick={() => onReconnect(error.id)}
+                onClick={onRefresh}
                 className="text-[11px] text-white/70 hover:text-white"
               >
-                Reconnect
+                Retry
               </button>
             </div>
-          )}
-          {events.length === 0 ? (
-            <div className="grid h-[126px] place-items-center rounded-[14px] bg-[#121212] text-[12px] text-white/40">
-              No events today
-            </div>
-          ) : (
-            <div
-              className={`notch-scroll space-y-1.5 overflow-y-auto pr-1 ${error ? "h-[96px]" : "h-[138px]"}`}
-            >
-              {events.map((event) => {
-                const provider = calendarService.getMeetingProvider(event);
-                return (
+          ))}
+          <div data-calendar-body className="flex h-[138px] flex-col overflow-hidden">
+            {events.length === 0 ? (
+              <div
+                className={`grid place-items-center rounded-[14px] bg-[#121212] text-[12px] text-white/40 ${
+                  errors.length ? "min-h-0 flex-1" : "h-[126px]"
+                }`}
+              >
+                No events today
+              </div>
+            ) : (
+              <div className="notch-scroll min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-1">
+                {events.map((event) => (
                   <div
                     key={event.id}
-                    className="flex h-[42px] items-center rounded-xl border border-[#1f1f1f] bg-[#121212] px-2.5"
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`Edit ${event.title}`}
+                    onClick={() => openEdit(event)}
+                    onKeyDown={(key) => {
+                      if (key.key === "Enter" || key.key === " ") {
+                        key.preventDefault();
+                        openEdit(event);
+                      }
+                    }}
+                    className="flex h-[42px] w-full items-center rounded-xl border border-[#1f1f1f] bg-[#121212] px-2.5 text-left outline-none hover:border-white/20 focus-visible:ring-2 focus-visible:ring-white/70"
                   >
                     <span
-                      className="mr-2.5 h-6 w-[3px] rounded-full"
+                      className="mr-2.5 h-6 w-[3px] shrink-0 rounded-full"
                       style={{ backgroundColor: event.color }}
                     />
-                    <span className="w-[52px] text-[11px] tabular-nums text-white/40">
+                    <span
+                      className="w-[52px] shrink-0 text-[11px] tabular-nums text-white/40"
+                      title={formatEventTime(event)}
+                    >
                       {event.time}
                     </span>
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-[11px] font-medium text-white">{event.title}</p>
-                      <p className="truncate text-[11px] text-white/40">{event.detail}</p>
+                      <p className="truncate text-[11px] text-white/40">
+                        {event.live ? "Live · " : ""}
+                        {event.detail}
+                      </p>
                     </div>
-                    {provider && <JoinButton live={event.live} provider={provider} compact />}
+                    {hasJoinableMeeting(event) && (
+                      <span
+                        onClick={(click) => click.stopPropagation()}
+                        onKeyDown={(key) => key.stopPropagation()}
+                      >
+                        <JoinButton
+                          live={event.live}
+                          provider={event.meetingProvider}
+                          compact
+                          onClick={() => onJoin(event)}
+                        />
+                      </span>
+                    )}
                   </div>
-                );
-              })}
-            </div>
-          )}
+                ))}
+              </div>
+            )}
+          </div>
         </>
       )}
       <CalendarConnectSheet
         open={connectOpen}
         accountCount={accounts.length}
-        onClose={() => setConnectOpen(false)}
-        onConnected={onConnect}
+        onClose={closeSheet}
+        onConnected={(provider) => {
+          onConnect?.(provider);
+          closeSheet();
+        }}
+        realMode={realMode}
+      />
+      <CalendarEventEditor
+        open={editor.open}
+        event={editor.event}
+        onClose={() => setEditor({ open: false, event: null })}
+        onSave={(id, draft) => onSave(id, draft)}
+        onDelete={(event) => onDelete(event)}
       />
     </div>
   );

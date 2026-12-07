@@ -2,6 +2,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::Manager;
 
+pub mod calendar;
 mod hotkeys;
 mod music;
 mod power;
@@ -43,8 +44,18 @@ pub fn run() {
       notes::notes_reveal,
       hotkeys_status,
       fullscreen_active,
+      // Phase 6A + later local Calendar integration.
+      calendar::state::calendar_get_state,
+      calendar::state::calendar_add_event,
+      calendar::state::calendar_update_event,
+      calendar::state::calendar_delete_event,
+      calendar::state::calendar_set_account_visible,
+      calendar::state::calendar_set_calendar_visible,
+      calendar::state::calendar_refresh,
+      calendar::state::calendar_open_url,
+      calendar::state::calendar_changes,
       performance::performance_snapshot,
-      performance::performance_ready
+      performance::performance_ready,
     ])
     .plugin(tauri_plugin_notification::init())
     .setup(|app| {
@@ -178,10 +189,46 @@ pub fn run() {
       // silent baseline and no audio/video device is ever opened.
       privacy_indicator::start(app.handle().clone());
 
+      // Phase 6A: finish any interrupted calendar transaction and load the
+      // calendar state before any settings consumer can read stale bytes.
+      let calendar_config_dir = app.path().app_config_dir().expect("Failed to get config dir");
+      let mut calendar_state =
+        match calendar::state::CalendarState::new(calendar_config_dir.clone()) {
+          Ok(state) => state,
+          Err(error) => {
+            log::error!("calendar startup failed: {error}");
+            return Err(std::io::Error::other(error).into());
+          }
+        };
+
+      let event_app = app.handle().clone();
+      let event_emitter: calendar::state::CalendarEventEmitter =
+        std::sync::Arc::new(move |name: &str, payload: serde_json::Value| {
+          let _ = tauri::Emitter::emit(&event_app, name, payload);
+        });
+      calendar_state.set_event_emitter(event_emitter);
+
+      let settings_app = app.handle().clone();
+      calendar_state.set_accounts_saver(std::sync::Arc::new(
+        move |accounts: &[calendar::model::CalendarAccountMeta]| {
+          settings::set_calendar_accounts(&settings_app, accounts)
+        },
+      ));
+
+      // Exact-byte writer: the transaction already holds the settings lock, so
+      // this closure must not deserialize/re-serialize or re-take the lock.
+      let settings_writer_dir = calendar_config_dir.clone();
+      calendar_state.set_settings_bytes_saver(std::sync::Arc::new(
+        move |bytes: &[u8]| settings::write_bytes_at(&settings_writer_dir, bytes),
+      ));
+
+      let calendar_state = std::sync::Arc::new(std::sync::Mutex::new(calendar_state));
+      app.manage(calendar_state.clone());
+      calendar::state::start_reminder_thread(calendar_state);
+
       // Performance Bar: detection runs at a low rate but the metric collectors
       // and the overlay webview only exist while the bar is visible.
       performance::start(app.handle().clone());
-
       // Rebindable global hotkeys are registered on the keyboard-hook message
       // thread below. They call the media/state code paths in Rust directly
       // (no simulated keys).
@@ -217,8 +264,10 @@ pub fn run() {
 }
 
 mod settings {
+  use crate::calendar::model::{ensure_local_account, CalendarAccountMeta};
   use serde::{Deserialize, Serialize};
   use std::fs;
+  use std::path::{Path, PathBuf};
   use std::sync::{LazyLock, RwLock};
   use tauri::Manager;
 
@@ -449,18 +498,6 @@ mod settings {
     );
   }
 
-  #[derive(Debug, Serialize, Deserialize, Clone)]
-  #[serde(rename_all = "camelCase")]
-  pub struct CalendarAccountMeta {
-    pub id: String,
-    pub provider: String,
-    pub name: String,
-    pub email: String,
-    pub color: String,
-    pub visible: bool,
-    pub status: String,
-  }
-
   const DEFAULT_SETTINGS: &str = r#"{
     "settingsVersion": 2,
     "notch": {
@@ -508,29 +545,116 @@ mod settings {
     }
   }
 
-  #[allow(dead_code)]
-  pub fn load_settings(handle: &tauri::AppHandle) -> Result<AppSettings, String> {
-    let config_dir = handle.path().app_config_dir().map_err(|e| e.to_string())?;
-    let settings_path = config_dir.join("settings.json");
-    let content = fs::read_to_string(&settings_path).map_err(|e| e.to_string())?;
+  /// Serialises every settings read-modify-write, including calendar account
+  /// metadata, so a frontend save cannot clobber a concurrent calendar save.
+  static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+  fn config_dir(handle: &tauri::AppHandle) -> Result<PathBuf, String> {
+    handle.path().app_config_dir().map_err(|e| e.to_string())
+  }
+
+  fn settings_path(dir: &Path) -> PathBuf {
+    dir.join("settings.json")
+  }
+
+  fn load_settings(handle: &tauri::AppHandle) -> Result<AppSettings, String> {
+    let dir = config_dir(handle)?;
+    let content = fs::read_to_string(settings_path(&dir)).map_err(|e| e.to_string())?;
     serde_json::from_str(&content).map_err(|e| e.to_string())
   }
 
-  #[allow(dead_code)]
-  pub fn save_settings(handle: &tauri::AppHandle, settings: &AppSettings) -> Result<(), String> {
-    // Two quick toggles can run `settings_set` concurrently; the shared temp
-    // file would otherwise race.
-    static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = SAVE_LOCK
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let config_dir = handle.path().app_config_dir().map_err(|e| e.to_string())?;
-    let settings_path = config_dir.join("settings.json");
-    let temp_path = config_dir.join("settings.json.tmp");
+  /// Disk value used by read-modify-write; missing/corrupt uses defaults.
+  fn load_from_dir(dir: &Path) -> AppSettings {
+    match fs::read_to_string(settings_path(dir)) {
+      Ok(content) => match serde_json::from_str(&content) {
+        Ok(settings) => settings,
+        Err(err) => {
+          log::warn!("settings: using defaults ({err})");
+          AppSettings::default()
+        }
+      },
+      Err(err) => {
+        log::warn!("settings: using defaults ({err})");
+        AppSettings::default()
+      }
+    }
+  }
+
+  fn write_to_dir(dir: &Path, settings: &AppSettings) -> Result<(), String> {
+    let path = settings_path(dir);
+    let temp_path = dir.join("settings.json.tmp");
     let content = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     fs::write(&temp_path, content).map_err(|e| e.to_string())?;
-    fs::rename(&temp_path, &settings_path).map_err(|e| e.to_string())?;
+    fs::rename(&temp_path, &path).map_err(|e| e.to_string())?;
     Ok(())
+  }
+
+  fn save_lock() -> std::sync::MutexGuard<'static, ()> {
+    SAVE_LOCK
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+  }
+
+  /// Atomic read-modify-write. The lock is held for the whole operation, not
+  /// only the final file write.
+  pub fn update_at<F>(dir: &Path, f: F) -> Result<AppSettings, String>
+  where
+    F: FnOnce(&mut AppSettings),
+  {
+    let _guard = save_lock();
+    let mut settings = load_from_dir(dir);
+    f(&mut settings);
+    write_to_dir(dir, &settings)?;
+    Ok(settings)
+  }
+
+  pub fn update<F>(handle: &tauri::AppHandle, f: F) -> Result<AppSettings, String>
+  where
+    F: FnOnce(&mut AppSettings),
+  {
+    update_at(&config_dir(handle)?, f)
+  }
+
+  pub fn set_calendar_accounts_at(
+    dir: &Path,
+    accounts: &[CalendarAccountMeta],
+  ) -> Result<(), String> {
+    update_at(dir, |settings| settings.calendar_accounts = accounts.to_vec()).map(|_| ())
+  }
+
+  pub fn set_calendar_accounts(
+    handle: &tauri::AppHandle,
+    accounts: &[CalendarAccountMeta],
+  ) -> Result<(), String> {
+    set_calendar_accounts_at(&config_dir(handle)?, accounts)
+  }
+
+  /// Saves a frontend settings payload while keeping backend-authoritative
+  /// calendar metadata from disk.
+  pub fn save_from_frontend_at(
+    dir: &Path,
+    incoming: AppSettings,
+  ) -> Result<AppSettings, String> {
+    update_at(dir, move |disk| {
+      let accounts = std::mem::take(&mut disk.calendar_accounts);
+      *disk = incoming;
+      disk.calendar_accounts = accounts;
+      disk.settings_version = SETTINGS_VERSION;
+    })
+  }
+
+  pub fn save_from_frontend(
+    handle: &tauri::AppHandle,
+    incoming: AppSettings,
+  ) -> Result<AppSettings, String> {
+    save_from_frontend_at(&config_dir(handle)?, incoming)
+  }
+
+  /// Replaces the file under the same lock. Startup migration uses this.
+  fn save_settings(handle: &tauri::AppHandle, settings: &AppSettings) -> Result<(), String> {
+    let dir = config_dir(handle)?;
+    let _guard = save_lock();
+    write_to_dir(&dir, settings)
   }
 
   /// Reads the file, or falls back to defaults when it is missing/corrupt.
@@ -559,11 +683,14 @@ mod settings {
     true
   }
 
-  /// Loads once at startup: migrate if needed, seed the live state, log the
-  /// four toggles. Missing/corrupt files end up at the defaults.
+  /// Loads once at startup: migrate if needed, seed the built-in local
+  /// calendar account, seed the live state, log the four toggles.
+  /// Missing/corrupt files end up at the defaults.
   pub fn init(handle: &tauri::AppHandle) {
     let mut settings = load_or_default(handle);
-    if apply_version_migration(&mut settings) {
+    let migrated = apply_version_migration(&mut settings);
+    let seeded = ensure_local_account(&mut settings.calendar_accounts);
+    if migrated || seeded {
       if let Err(err) = save_settings(handle, &settings) {
         log::warn!("settings: failed to save migrated file ({err})");
       }
@@ -736,6 +863,122 @@ mod settings {
       assert!(settings.timer_last_custom_ms.is_none());
       assert!(settings.timer_sound);
     }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+      let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+      let dir = std::env::temp_dir().join(format!(
+        "float-settings-{tag}-{}-{nanos}",
+        std::process::id()
+      ));
+      let _ = std::fs::remove_dir_all(&dir);
+      std::fs::create_dir_all(&dir).unwrap();
+      dir
+    }
+
+    #[test]
+    fn calendar_visibility_survives_stale_frontend_settings_save() {
+      let dir = temp_dir("visibility");
+      let mut account = CalendarAccountMeta::local_default();
+      account.visible = false;
+      account.calendar_visibility.insert("local".to_string(), false);
+      set_calendar_accounts_at(&dir, &[account]).unwrap();
+
+      // A stale webview snapshot has no accounts and must not overwrite them.
+      save_from_frontend_at(&dir, AppSettings::default()).unwrap();
+
+      let disk = load_from_dir(&dir);
+      assert_eq!(disk.calendar_accounts.len(), 1);
+      assert!(!disk.calendar_accounts[0].visible);
+      assert_eq!(
+        disk.calendar_accounts[0].calendar_visibility.get("local"),
+        Some(&false)
+      );
+      let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imported_calendar_metadata_survives_stale_frontend_settings_save() {
+      let dir = temp_dir("imported");
+      let mut account = CalendarAccountMeta::local_default();
+      account
+        .calendar_names
+        .insert("ics-import-1".to_string(), "Team feed".to_string());
+      account
+        .calendar_visibility
+        .insert("ics-import-1".to_string(), true);
+      set_calendar_accounts_at(&dir, &[account]).unwrap();
+
+      let mut stale = AppSettings::default();
+      stale.notch.shortcut = "Ctrl + Alt + Space".to_string();
+      stale.calendar_accounts = vec![CalendarAccountMeta::local_default()];
+      save_from_frontend_at(&dir, stale).unwrap();
+
+      let disk = load_from_dir(&dir);
+      assert_eq!(disk.notch.shortcut, "Ctrl + Alt + Space");
+      assert_eq!(disk.calendar_accounts.len(), 1);
+      assert_eq!(
+        disk.calendar_accounts[0]
+          .calendar_names
+          .get("ics-import-1")
+          .map(String::as_str),
+        Some("Team feed")
+      );
+      assert_eq!(
+        disk.calendar_accounts[0].calendar_visibility.get("ics-import-1"),
+        Some(&true)
+      );
+      let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_settings_and_calendar_updates_are_not_lost() {
+      let dir = temp_dir("race");
+      let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+      let settings_dir = dir.clone();
+      let settings_barrier = barrier.clone();
+      let settings_thread = std::thread::spawn(move || {
+        settings_barrier.wait();
+        for i in 0..200 {
+          let mut incoming = AppSettings::default();
+          incoming.notch.shortcut = format!("s-{i}");
+          save_from_frontend_at(&settings_dir, incoming).unwrap();
+          std::thread::yield_now();
+        }
+      });
+
+      let calendar_dir = dir.clone();
+      let calendar_barrier = barrier.clone();
+      let calendar_thread = std::thread::spawn(move || {
+        calendar_barrier.wait();
+        for i in 0..200 {
+          let mut account = CalendarAccountMeta::local_default();
+          account
+            .calendar_names
+            .insert("local".to_string(), format!("cal-{i}"));
+          set_calendar_accounts_at(&calendar_dir, &[account]).unwrap();
+          std::thread::yield_now();
+        }
+      });
+
+      settings_thread.join().unwrap();
+      calendar_thread.join().unwrap();
+
+      let disk = load_from_dir(&dir);
+      assert_eq!(disk.notch.shortcut, "s-199");
+      assert_eq!(disk.calendar_accounts.len(), 1);
+      assert_eq!(
+        disk.calendar_accounts[0]
+          .calendar_names
+          .get("local")
+          .map(String::as_str),
+        Some("cal-199")
+      );
+      let _ = std::fs::remove_dir_all(&dir);
+    }
   }
 }
 
@@ -769,11 +1012,12 @@ async fn settings_set(
   // Never let a frontend payload downgrade the version and re-trigger the
   // one-time migration.
   settings.settings_version = settings::SETTINGS_VERSION;
-  settings::save_settings(&handle, &settings)?;
-  settings::set_live(&settings.notch);
-  hotkeys::reload(&handle, &settings.notch);
-  timer::apply_sound_setting(&handle, settings.timer_sound);
-  settings::log_values(&settings.notch);
+  // Calendar metadata is backend-owned: re-read it from disk while saving.
+  let saved = settings::save_from_frontend(&handle, settings)?;
+  settings::set_live(&saved.notch);
+  hotkeys::reload(&handle, &saved.notch);
+  timer::apply_sound_setting(&handle, saved.timer_sound);
+  settings::log_values(&saved.notch);
   Ok(())
 }
 

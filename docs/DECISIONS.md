@@ -35,6 +35,32 @@ UI/UX
   apply the visible open geometry (payload `pinned` preserved), re-emit once;
   any received plan clears the pending watchdog.
 
+Calendar (Phase 6A)
+- Persisted account metadata and runtime sync state are separate shapes.
+  `CalendarAccountMeta` (id, provider, name, email, color, visible,
+  calendarVisibility, calendarNames, sourceRef) is the only account shape in
+  `settings.json`; `status`, `lastSyncedAt`, `error` and the per-account
+  calendar list live in `CalendarAccountState` inside the runtime
+  `CalendarSnapshot` and are never written to disk. Legacy settings that still
+  carry a `status` field load with that unknown field ignored.
+- `calendar/local.json` (local events) and `calendar/cache.json`
+  (provider/ICS cache: canonical events, tombstones, sync cursors, validators,
+  local-ID counter) load independently. A corrupt file is renamed to
+  `<name>.corrupt-<unix_nanos>` when possible, otherwise left untouched; its
+  original bytes are never overwritten with an empty file and the other file
+  stays usable. Each failure surfaces its own `CalendarRuntimeError`
+  (`local_storage_corrupt` / `provider_cache_corrupt`) in
+  `CalendarSnapshot.storage_errors` and blocks writes only for the affected
+  file. Recovery is manual and never deletes the preserved bytes.
+- Imported local `.ics` files get unique `calendar_id`/`source_id` values from
+  the cache's local-ID counter so imports never overwrite one another; their
+  stable display labels persist in `CalendarAccountMeta.calendar_names`.
+- Canonical stored events contain no derived display fields (`time`, `detail`,
+  `live`, `isEditable`); those exist only in `CalendarEventView`.
+- icalendar 0.17.17 (`parser`, `recurrence`, `chrono-tz` features): maintained RFC 5545 parser whose recurrence support covers bounded RRULE/RDATE/EXDATE expansion without hand-rolled recurrence code.
+- chrono-tz directly pinned to =0.10.4: directly pinned IANA timezone database used to validate ICS TZIDs without relying on a transitive dependency.
+- tauri-plugin-dialog 2 on the Rust side: native OS file picker for user-selected local .ics files without giving the webview filesystem access.
+
 Global shortcuts
 - Defaults are `Alt+N` (open Notes), `Alt+C` (next track) and `Alt+Z`
   (previous track). All three plus a master `hotkeysEnabled` switch are
@@ -216,6 +242,13 @@ Backend
   0.62 is already required for the shell, SMTC, power and hotkeys; `winreg`
   would add a second registry wrapper for the same OS calls. No admin rights,
   no device access, no network.
+- chrono 0.4 (default-features = false, features ["serde"]): canonical all-day
+  event dates need `chrono::NaiveDate` with stable `YYYY-MM-DD` serde support;
+  the crate was already present in `Cargo.lock` transitively, so this enables
+  the `serde` feature rather than adding a new date library.
+- chrono-tz 0.10: floating/named-timezone instants require the IANA timezone
+  database; the caller supplies the timezone id and no OS timezone dependency
+  is added.
 
 Frontend
 - @fontsource-variable/inter: bundle Inter locally (no remote font import,

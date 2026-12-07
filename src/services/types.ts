@@ -75,6 +75,200 @@ export type CalendarAccount = {
   status: "synced" | "error";
 };
 
+/**
+ * Canonical provider kinds (`ProviderKind` in Rust). Kept separate from the
+ * mock-only `CalendarProvider` until the calendar UI is rewired.
+ */
+export type CalendarProviderKind = "local" | "ics" | "google" | "outlook";
+
+/** Runtime-only sync status (`SyncStatus` in Rust). Never persisted. */
+export type CalendarSyncStatus =
+  | "connecting"
+  | "syncing"
+  | "synced"
+  | "error"
+  | "needsAuth";
+
+export type CalendarEventStatus = "confirmed" | "tentative" | "cancelled";
+
+export type CalendarTransparency = "opaque" | "transparent";
+
+export type CalendarEventVisibility = "public" | "private" | "confidential";
+
+export type MeetingProvider = "googleMeet" | "zoom" | "teams" | "webex";
+
+export type OriginalDateTimeKind =
+  | "utc"
+  | "namedTz"
+  | "floating"
+  | "dateOnly";
+
+export type OriginalDateTime = {
+  raw: string;
+  kind: OriginalDateTimeKind;
+  timezone: string | null;
+  offsetMinutes: number | null;
+};
+
+export type EventMoment = {
+  instantMs: number;
+  original: OriginalDateTime;
+};
+
+/** serde tag `kind`; all-day dates are ISO `YYYY-MM-DD` strings. */
+export type EventTiming =
+  | { kind: "timed"; start: EventMoment; end: EventMoment }
+  | {
+      kind: "allDay";
+      startDate: string;
+      endDateExclusive: string;
+      calendarTimezone: string | null;
+    };
+
+export type RecurrenceIdentity = {
+  seriesId: string | null;
+  recurrenceId: OriginalDateTime | null;
+  isException: boolean;
+  sequence: number | null;
+  rrule: string | null;
+  rdates: string[];
+  exdates: string[];
+};
+
+export type RecurrenceView = {
+  seriesId: string | null;
+  recurrenceId: string | null;
+  isException: boolean;
+};
+
+export type MeetingInfo = {
+  url: string;
+  provider: MeetingProvider;
+};
+
+/** Persisted account metadata (`CalendarAccountMeta` in Rust). */
+export type CalendarAccountMeta = {
+  id: string;
+  provider: CalendarProviderKind;
+  name: string;
+  email: string | null;
+  color: string;
+  visible: boolean;
+  calendarVisibility: Record<string, boolean>;
+  calendarNames: Record<string, string>;
+  sourceRef: string | null;
+};
+
+export type CalendarRuntimeInfo = {
+  id: string;
+  name: string;
+  color: string;
+  visible: boolean;
+};
+
+/** Runtime-only account state (`CalendarAccountState` in Rust). */
+export type CalendarAccountState = {
+  id: string;
+  status: CalendarSyncStatus;
+  lastSyncedAt: number | null;
+  error: string | null;
+  calendars: CalendarRuntimeInfo[];
+};
+
+/**
+ * Canonical event as stored in `calendar/local.json` or `calendar/cache.json`.
+ * Display-only fields (`time`, `detail`, `live`, `isEditable`) are never
+ * persisted.
+ */
+export type StoredCalendarEvent = {
+  id: string;
+  accountId: string;
+  calendarId: string;
+  provider: CalendarProviderKind;
+  sourceId: string;
+  title: string;
+  description: string | null;
+  location: string | null;
+  url: string | null;
+  status: CalendarEventStatus;
+  transparency: CalendarTransparency;
+  visibility: CalendarEventVisibility;
+  timing: EventTiming;
+  recurrence: RecurrenceIdentity;
+  meeting: MeetingInfo | null;
+  sourceUpdatedAt: number | null;
+};
+
+/** Derived display event (`CalendarEventView` in Rust). Never persisted. */
+export type CalendarEventView = {
+  id: string;
+  accountId: string;
+  calendarId: string;
+  title: string;
+  detail: string;
+  time: string;
+  startsAt: number;
+  endsAt: number;
+  allDay: boolean;
+  timezone: string | null;
+  color: string;
+  location: string | null;
+  meetingUrl: string | null;
+  meetingProvider: MeetingProvider | null;
+  status: CalendarEventStatus;
+  live: boolean;
+  isEditable: boolean;
+  recurrence: RecurrenceView;
+};
+
+/** File-scoped storage corruption (`CalendarRuntimeError` in Rust). */
+export type CalendarRuntimeError = {
+  code: string;
+  message: string;
+  fileName: string;
+  quarantineFileName: string | null;
+};
+
+/** Snapshot DTO matching Rust. Rust does not include a version or timestamp. */
+export type CalendarSnapshot = {
+  accounts: CalendarAccountState[];
+  events: CalendarEventView[];
+  nextEvent: CalendarEventView | null;
+  storageErrors: CalendarRuntimeError[];
+};
+
+/** Rust `LocalEventDraft` for local create/update commands. */
+export type LocalEventDraft = {
+  title: string;
+  startMs: number;
+  endMs: number;
+  allDay?: boolean;
+  description?: string | null;
+  location?: string | null;
+};
+
+/** Rust `ReminderCandidate`; `null` clears the compact-bar reminder. */
+export type CalendarReminder = {
+  eventId: string;
+  title: string;
+  startsAt: number;
+  activityId: string;
+};
+
+/** React-facing calendar contract shared by mock and Tauri implementations. */
+export type CalendarService = {
+  getState(): Promise<CalendarSnapshot>;
+  subscribe(listener: (snapshot: CalendarSnapshot) => void): () => void;
+  subscribeReminder(listener: (reminder: CalendarReminder | null) => void): () => void;
+  refresh(): Promise<void>;
+  addEvent(draft: LocalEventDraft): Promise<void>;
+  updateEvent(id: string, draft: LocalEventDraft): Promise<void>;
+  deleteEvent(id: string): Promise<void>;
+  setAccountVisible(id: string, visible: boolean): Promise<void>;
+  setCalendarVisible(accountId: string, calendarId: string, visible: boolean): Promise<void>;
+  join(url: string): Promise<void>;
+};
+
 export type Note = {
   id: string;
   title: string;
