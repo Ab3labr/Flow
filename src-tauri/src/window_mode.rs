@@ -29,6 +29,36 @@ pub const PANEL_WIDTH_LOGICAL: f64 = 480.0;
 /// live pill still counts as open for hover-trigger purposes.
 static PANEL_CLOSED: AtomicBool = AtomicBool::new(true);
 
+/// True while a modal native file picker owns the foreground. The global
+/// outside-click hook must not collapse the panel while the user is clicking
+/// inside the picker window, otherwise the import result can never be shown.
+static PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_picker_active(active: bool) {
+  PICKER_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+pub fn picker_active() -> bool {
+  PICKER_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// RAII guard for a native picker. Dropping it always resets picker state,
+/// including cancellation, rejected picker creation, errors, and command drop.
+pub struct PickerActiveGuard;
+
+impl PickerActiveGuard {
+  pub fn new() -> Self {
+    set_picker_active(true);
+    Self
+  }
+}
+
+impl Drop for PickerActiveGuard {
+  fn drop(&mut self) {
+    set_picker_active(false);
+  }
+}
+
 /// True while the panel is idle (hidden), i.e. hover may open it.
 pub fn is_closed() -> bool {
   PANEL_CLOSED.load(Ordering::Relaxed)
@@ -950,5 +980,23 @@ mod tests {
       Some(750)
     );
     assert_eq!(trigger_age_ms(queued_at + Duration::from_secs(1), queued_at), None);
+  }
+
+  #[test]
+  fn picker_active_guard_resets_on_drop_and_cancellation() {
+    set_picker_active(false);
+    let guard = PickerActiveGuard::new();
+    assert!(picker_active());
+    drop(guard);
+    assert!(!picker_active());
+
+    let guard = PickerActiveGuard::new();
+    assert!(picker_active());
+    let result = std::panic::catch_unwind(move || {
+      let _guard = guard;
+      panic!("simulate cancelled picker");
+    });
+    assert!(result.is_err());
+    assert!(!picker_active());
   }
 }

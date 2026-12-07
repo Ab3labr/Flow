@@ -328,6 +328,63 @@ test("join forwards a valid https URL to calendar_open_url", async () => {
   ]);
 });
 
+test("importLocalIcs invokes the import command and publishes its snapshot", async () => {
+  const next = snapshot("imported");
+  const h = makeHarness({ calendar_import_local_ics: next });
+  const seen: CalendarSnapshot[] = [];
+  h.service.subscribe((value) => seen.push(value));
+
+  await h.service.importLocalIcs();
+
+  assert.deepEqual(h.calls, [{ command: "calendar_import_local_ics", args: {} }]);
+  assert.deepEqual(seen, [next]);
+});
+
+test("removeLocalImport invokes the remove command with the calendar id", async () => {
+  const next = snapshot("removed");
+  const h = makeHarness({ calendar_remove_local_import: next });
+  const seen: CalendarSnapshot[] = [];
+  h.service.subscribe((value) => seen.push(value));
+
+  await h.service.removeLocalImport("ics-import-2");
+
+  assert.deepEqual(h.calls, [
+    {
+      command: "calendar_remove_local_import",
+      args: { calendarId: "ics-import-2" },
+    },
+  ]);
+  assert.deepEqual(seen, [next]);
+});
+
+test("import and remove failures reject without publishing a snapshot", async () => {
+  const cases = [
+    {
+      name: "importLocalIcs",
+      run: (service: CalendarService) => service.importLocalIcs(),
+      command: "calendar_import_local_ics",
+      message: "Import failed",
+    },
+    {
+      name: "removeLocalImport",
+      run: (service: CalendarService) => service.removeLocalImport("ics-import-1"),
+      command: "calendar_remove_local_import",
+      message: "Remove failed",
+    },
+  ] as const;
+
+  for (const item of cases) {
+    const h = makeHarness({
+      [item.command]: Promise.reject(new Error(item.message)),
+    });
+    const seen: CalendarSnapshot[] = [];
+    h.service.subscribe((value) => seen.push(value));
+
+    await assert.rejects(item.run(h.service));
+    assert.deepEqual(seen, [], item.name);
+  }
+});
+
 test("mock calendar service exposes the new contract without dropping legacy methods", async () => {
   const { calendarService } = await import("./mockServices.ts");
 

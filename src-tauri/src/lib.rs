@@ -54,10 +54,13 @@ pub fn run() {
       calendar::state::calendar_refresh,
       calendar::state::calendar_open_url,
       calendar::state::calendar_changes,
+      calendar::state::calendar_import_local_ics,
+      calendar::state::calendar_remove_local_import,
       performance::performance_snapshot,
       performance::performance_ready,
     ])
     .plugin(tauri_plugin_notification::init())
+    .plugin(tauri_plugin_dialog::init())
     .setup(|app| {
       #[cfg(target_os = "windows")]
       {
@@ -263,7 +266,7 @@ pub fn run() {
   }
 }
 
-mod settings {
+pub mod settings {
   use crate::calendar::model::{ensure_local_account, CalendarAccountMeta};
   use serde::{Deserialize, Serialize};
   use std::fs;
@@ -595,6 +598,41 @@ mod settings {
       .unwrap_or_else(|poisoned| poisoned.into_inner())
   }
 
+  /// Held by the calendar transaction path across the full settings
+  /// read-modify-write so a frontend save cannot interleave with a commit.
+  pub(crate) fn lock_settings() -> std::sync::MutexGuard<'static, ()> {
+    save_lock()
+  }
+
+  /// Finishes any interrupted calendar transaction before a settings write.
+  /// A surviving `Committed` journal is rolled forward first, so it can never
+  /// overwrite settings written afterwards.
+  pub(crate) fn recover_for_write(dir: &Path) -> Result<(), String> {
+    crate::calendar::transaction::recover(dir)
+      .map(|_| ())
+      .map_err(|error| error.to_string())
+  }
+
+  /// Reads the current on-disk settings exactly as the transaction will see
+  /// them. Callers must already hold [`lock_settings`].
+  pub fn load_settings_at(dir: &Path) -> Result<AppSettings, String> {
+    let content = fs::read_to_string(settings_path(dir)).map_err(|e| e.to_string())?;
+    serde_json::from_str(&content).map_err(|e| e.to_string())
+  }
+
+  /// Serializes settings without writing. The transaction stores these exact
+  /// bytes and the writer must not re-serialize them.
+  pub fn serialize_settings(settings: &AppSettings) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(settings).map_err(|e| e.to_string())
+  }
+
+  /// Exact-byte atomic settings replacement used by the transaction writer.
+  /// It deliberately does not take the save lock: the caller already holds it.
+  pub fn write_bytes_at(dir: &Path, bytes: &[u8]) -> Result<(), String> {
+    crate::calendar::store::CalendarStore::write_bytes(&settings_path(dir), bytes)
+      .map_err(|_| "Settings write failed.".to_string())
+  }
+
   /// Atomic read-modify-write. The lock is held for the whole operation, not
   /// only the final file write.
   pub fn update_at<F>(dir: &Path, f: F) -> Result<AppSettings, String>
@@ -602,6 +640,9 @@ mod settings {
     F: FnOnce(&mut AppSettings),
   {
     let _guard = save_lock();
+    // A stale `Committed` journal must never overwrite this newer write, so
+    // finish recovery before reading the current file.
+    recover_for_write(dir)?;
     let mut settings = load_from_dir(dir);
     f(&mut settings);
     write_to_dir(dir, &settings)?;
@@ -654,6 +695,7 @@ mod settings {
   fn save_settings(handle: &tauri::AppHandle, settings: &AppSettings) -> Result<(), String> {
     let dir = config_dir(handle)?;
     let _guard = save_lock();
+    recover_for_write(&dir)?;
     write_to_dir(&dir, settings)
   }
 

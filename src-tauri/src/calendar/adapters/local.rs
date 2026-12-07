@@ -1,3 +1,4 @@
+use crate::calendar::meetings::extract_meeting_url;
 use crate::calendar::model::{
   EventMoment, EventStatus, EventTiming, OriginalDateTime, OriginalDateTimeKind, ProviderKind,
   RecurrenceIdentity, StoredCalendarEvent, Transparency, Visibility,
@@ -98,6 +99,11 @@ fn build_event(id: u64, draft: LocalEventDraft) -> Result<StoredCalendarEvent, C
     }
   };
   let id = format!("local-event-{id}");
+  let meeting = extract_meeting_url(
+    None,
+    draft.location.as_deref(),
+    draft.description.as_deref(),
+  );
   Ok(StoredCalendarEvent {
     source_id: id.clone(),
     id,
@@ -121,7 +127,7 @@ fn build_event(id: u64, draft: LocalEventDraft) -> Result<StoredCalendarEvent, C
       rdates: Vec::new(),
       exdates: Vec::new(),
     },
-    meeting: None,
+    meeting,
     source_updated_at: None,
   })
 }

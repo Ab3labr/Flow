@@ -205,6 +205,11 @@ export function Notch() {
     }
     setTab(next);
   }, []);
+  const handlePickerStart = useCallback(() => {
+    window.clearTimeout(hoverTimer.current);
+    window.clearTimeout(leaveTimer.current);
+    setPinned(true);
+  }, []);
   const settingsRef = useRef<NotchSettings>(DEFAULT_NOTCH_SETTINGS);
   const settingsSaveSequence = useRef(0);
   const track = isMockMode ? mockTracks[trackIndex] : realTrack;
@@ -1095,6 +1100,7 @@ export function Notch() {
           onToggleCalendar={toggleCalendar}
           onRefresh={() => void refreshCalendar()}
           onJoin={joinCalendarEvent}
+          onImportStart={handlePickerStart}
           realMode={!isMockMode}
         />
       </ErrorBoundary>
@@ -1142,6 +1148,8 @@ export function Notch() {
           onReconnect={() => updateSettings({ ...settingsRef.current, noCalendars: false })}
           onToggleCalendar={toggleCalendar}
           onRefresh={() => void refreshCalendar()}
+          onRemoveImport={(calendarId) => calendarReadService.removeLocalImport(calendarId)}
+          onImportStart={handlePickerStart}
           realMode={!isMockMode}
         />
       </ErrorBoundary>

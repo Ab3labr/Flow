@@ -2,12 +2,15 @@ import { Check, Eye, EyeOff, RefreshCw, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useState } from "react";
 import {
+  calendarReadService,
   calendarService,
   type CalendarProvider,
   type CalendarRuntimeInfo,
   type CalendarSyncStatus,
 } from "../services";
 import { PressButton } from "./TopBar";
+
+const IMPORT_ERROR = "That .ics file could not be imported. Check the file and try again.";
 
 export function CalendarAccountRow({
   accountId,
@@ -18,6 +21,7 @@ export function CalendarAccountRow({
   onToggle,
   onDisconnect,
   onReconnect,
+  onRemove,
 }: {
   accountId: string;
   calendar: CalendarRuntimeInfo;
@@ -27,6 +31,7 @@ export function CalendarAccountRow({
   onToggle: () => void;
   onDisconnect: () => void;
   onReconnect: () => void;
+  onRemove?: () => void;
 }) {
   return (
     <div className="rounded-xl bg-[#121212] px-2.5 py-2" data-account-id={accountId}>
@@ -80,6 +85,14 @@ export function CalendarAccountRow({
             Disconnect
           </button>
         )}
+        {onRemove && (
+          <button
+            onClick={onRemove}
+            className="text-[11px] text-[#ff453a] hover:text-[#ff6a60]"
+          >
+            Remove
+          </button>
+        )}
       </div>
     </div>
   );
@@ -90,26 +103,49 @@ export function CalendarConnectSheet({
   accountCount,
   onClose,
   onConnected,
+  onImportStart,
   realMode = false,
 }: {
   open: boolean;
   accountCount: number;
   onClose: () => void;
   onConnected: (provider: CalendarProvider) => void;
+  onImportStart?: () => void;
   realMode?: boolean;
 }) {
   const [provider, setProvider] = useState<CalendarProvider | null>(null);
   const [step, setStep] = useState<"providers" | "signin" | "connecting" | "connected">(
     "providers",
   );
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
   const providerInfo = calendarService.getProviders().find((item) => item.id === provider);
 
   useEffect(() => {
     if (!open) {
       setProvider(null);
       setStep("providers");
+      setImporting(false);
+      setImportError(null);
     }
   }, [open]);
+
+  const importIcs = async () => {
+    if (importing) return;
+    // The native picker takes the foreground, so a hover-opened panel would
+    // otherwise close on pointer-leave before the result can be displayed.
+    onImportStart?.();
+    setImporting(true);
+    setImportError(null);
+    try {
+      await calendarReadService.importLocalIcs();
+    } catch {
+      // Never surface error text: it can contain a local file path.
+      setImportError(IMPORT_ERROR);
+    } finally {
+      setImporting(false);
+    }
+  };
 
   const connect = () => {
     if (!provider) return;
@@ -140,7 +176,7 @@ export function CalendarConnectSheet({
           </div>
 
           {realMode ? (
-            <div className="flex h-[130px] flex-col items-center justify-center text-center">
+            <div className="flex min-h-[130px] flex-col items-center justify-center py-1 text-center">
               <span className="grid h-9 w-9 place-items-center rounded-full bg-[#1c1c1c] text-[13px] font-semibold text-white/70">
                 L
               </span>
@@ -148,12 +184,24 @@ export function CalendarConnectSheet({
               <p className="mt-1 text-[11px] text-white/40">
                 Events stay on this PC. No account is needed.
               </p>
-              <PressButton
-                onClick={onClose}
-                className="mt-3 h-8 rounded-full bg-white px-4 text-[11px] font-semibold text-black hover:bg-white/85"
-              >
-                Done
-              </PressButton>
+              <div className="mt-3 flex items-center gap-1.5">
+                <PressButton
+                  onClick={() => void importIcs()}
+                  disabled={importing}
+                  className="h-8 rounded-full bg-[#1c1c1c] px-4 text-[11px] text-white/70 hover:bg-white/15 disabled:opacity-60"
+                >
+                  {importing ? "Importing…" : "Import .ics file"}
+                </PressButton>
+                <PressButton
+                  onClick={onClose}
+                  className="h-8 rounded-full bg-white px-4 text-[11px] font-semibold text-black hover:bg-white/85"
+                >
+                  Done
+                </PressButton>
+              </div>
+              {importError && (
+                <p className="mt-1.5 max-w-[260px] text-[10px] text-[#ff453a]">{importError}</p>
+              )}
             </div>
           ) : (
             <>

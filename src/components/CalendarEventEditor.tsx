@@ -46,11 +46,13 @@ function initialValues(event: CalendarEventView | null) {
     };
   }
   if (event.allDay) {
+    const inclusiveEnd = new Date(event.endsAt);
+    inclusiveEnd.setDate(inclusiveEnd.getDate() - 1);
     return {
       title: event.title,
       allDay: true,
       start: dateInput(event.startsAt),
-      end: dateInput(event.endsAt - 86_400_000),
+      end: dateInput(inclusiveEnd.getTime()),
       description: event.detail,
       location: event.location ?? "",
     };
@@ -105,7 +107,7 @@ export function CalendarEventEditor({
     }
     const startMs = allDay ? utcMidnight(start) : new Date(start).getTime();
     const endMs = allDay
-      ? (utcMidnight(end) ?? 0) + 86_400_000
+      ? (utcMidnight(end) ?? Number.NaN) + 86_400_000
       : new Date(end).getTime();
     if (startMs == null || !Number.isFinite(startMs) || !Number.isFinite(endMs)) {
       setError("Check the times");

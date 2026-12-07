@@ -1,6 +1,6 @@
 import { Plus } from "lucide-react";
 import { motion } from "motion/react";
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
   noteService,
   type CalendarProvider,
@@ -19,6 +19,8 @@ import type { OverlayPosition } from "../services/types";
 import { CalendarAccountRow, CalendarConnectSheet } from "./CalendarConnect";
 
 export type { NotchSettings };
+
+const REMOVAL_ERROR = "That imported calendar could not be removed. Try again.";
 
 /** Keep both ends of a long path readable in a narrow row. */
 export function middleEllipsis(value: string, max = 42): string {
@@ -117,6 +119,8 @@ export function SettingsView({
   onReconnect,
   onToggleCalendar,
   onRefresh,
+  onRemoveImport,
+  onImportStart,
   realMode = false,
 }: {
   settings: NotchSettings;
@@ -129,9 +133,13 @@ export function SettingsView({
   onReconnect?: (id: string) => void;
   onToggleCalendar: (accountId: string, calendarId: string, visible: boolean) => void;
   onRefresh: () => void;
+  onRemoveImport?: (calendarId: string) => Promise<void> | void;
+  onImportStart?: () => void;
   realMode?: boolean;
 }) {
   const [connectOpen, setConnectOpen] = useState(false);
+  const [removalError, setRemovalError] = useState<string | null>(null);
+  const removingRef = useRef(new Set<string>());
   const [notesFolder, setNotesFolder] = useState<string | null>(null);
   const [captureErrors, setCaptureErrors] = useState<
     Partial<Record<ShortcutField | "shortcut", string>>
@@ -183,6 +191,20 @@ export function SettingsView({
       void Promise.resolve(noteService.openFolder?.()).catch(() => undefined);
     } catch {
       // Ignore shell failures; settings stays usable.
+    }
+  };
+
+  const removeImport = async (calendarId: string) => {
+    if (!onRemoveImport || removingRef.current.has(calendarId)) return;
+    removingRef.current.add(calendarId);
+    try {
+      await onRemoveImport(calendarId);
+      setRemovalError(null);
+    } catch {
+      // Fixed copy only: a rejected message may carry a local path.
+      setRemovalError(REMOVAL_ERROR);
+    } finally {
+      removingRef.current.delete(calendarId);
     }
   };
 
@@ -489,6 +511,11 @@ export function SettingsView({
                   onReconnect?.(account.id);
                   onRefresh();
                 }}
+                onRemove={
+                  realMode && account.id === "local" && calendar.id.startsWith("ics-import-")
+                    ? () => void removeImport(calendar.id)
+                    : undefined
+                }
               />
             ))
           ) : (
@@ -500,6 +527,9 @@ export function SettingsView({
             </button>
           )}
         </div>
+        {removalError && (
+          <p className="mt-1.5 text-[10px] text-[#ff453a]">{removalError}</p>
+        )}
 
         <div className="mt-2 flex h-9 items-center justify-between rounded-xl bg-[#121212] px-2.5">
           <div className="min-w-0">
@@ -524,6 +554,7 @@ export function SettingsView({
         accountCount={accounts.length}
         onClose={() => setConnectOpen(false)}
         onConnected={onConnect}
+        onImportStart={onImportStart}
         realMode={realMode}
       />
     </div>

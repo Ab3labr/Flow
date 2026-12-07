@@ -224,6 +224,12 @@ export function createMockCalendarReadService(): CalendarService {
       }
       publish();
     },
+    async importLocalIcs() {
+      // Mock mode has no native picker; importing is a real-mode-only action.
+    },
+    async removeLocalImport(_calendarId) {
+      // Mock snapshots have no imported calendars to remove.
+    },
     async join(url) {
       if (!/^https:\/\//i.test(url)) {
         throw new Error("Only HTTPS meeting links can be opened");

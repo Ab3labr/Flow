@@ -1,7 +1,7 @@
 use crate::calendar::model::{
   CalendarAccountMeta, CalendarAccountState, CalendarEventView, CalendarRuntimeInfo,
-  CalendarSnapshot, EventMoment, EventStatus, EventTiming, OriginalDateTimeKind, RecurrenceView,
-  StoredCalendarEvent, SyncStatus, Transparency,
+  CalendarSnapshot, EventMoment, EventStatus, EventTiming, OriginalDateTimeKind, ProviderKind,
+  RecurrenceView, StoredCalendarEvent, SyncStatus, Transparency,
 };
 use crate::calendar::reminders::normalize_floating_start_ms;
 use crate::calendar::store::CalendarCache;
@@ -173,7 +173,8 @@ impl CalendarEngine {
       .account(&event.source.account_id)
       .map(|account| account.color.clone())
       .unwrap_or_else(|| DEFAULT_COLOR.to_string());
-    let is_editable = event.source.account_id == "local";
+    let is_editable =
+      event.source.account_id == "local" && event.source.provider == ProviderKind::Local;
     CalendarEventView {
       id: event.source.id.clone(),
       account_id: event.source.account_id.clone(),
@@ -208,7 +209,7 @@ impl CalendarEngine {
     let events = self
       .events
       .iter()
-      .filter(|event| self.visible(event))
+      .filter(|event| self.visible(event) && event.source.status != EventStatus::Cancelled)
       .map(|event| self.view(event, now_ms))
       .collect();
     CalendarSnapshot {
@@ -757,5 +758,57 @@ mod tests {
       }
       _ => panic!("fixture must be timed"),
     }
+  }
+
+  #[test]
+  fn local_event_is_editable() {
+    let event = timed(
+      "local-event-1",
+      "local",
+      "local",
+      utc_ms(25, 9, 0),
+      utc_ms(25, 10, 0),
+      EventStatus::Confirmed,
+      Transparency::Opaque,
+    );
+    let engine = CalendarEngine::new(cache(vec![event]), vec![account("local", true, None)], "UTC");
+    let snapshot = engine.snapshot(utc_ms(25, 9, 30));
+    assert!(snapshot.events[0].is_editable);
+  }
+
+  #[test]
+  fn imported_cache_event_is_not_editable() {
+    let mut event = timed(
+      "file-import-1-event-1",
+      "local",
+      "ics-import-1",
+      utc_ms(25, 9, 0),
+      utc_ms(25, 10, 0),
+      EventStatus::Confirmed,
+      Transparency::Opaque,
+    );
+    event.provider = ProviderKind::Ics;
+    event.source_id = "file-import-1".to_string();
+    let engine = CalendarEngine::new(cache(vec![event]), vec![account("local", true, None)], "UTC");
+    let snapshot = engine.snapshot(utc_ms(25, 9, 30));
+    assert_eq!(snapshot.events.len(), 1);
+    assert!(!snapshot.events[0].is_editable);
+  }
+
+  #[test]
+  fn cancelled_event_is_not_in_the_snapshot() {
+    let event = timed(
+      "local-event-cancelled",
+      "local",
+      "local",
+      utc_ms(25, 9, 0),
+      utc_ms(25, 10, 0),
+      EventStatus::Cancelled,
+      Transparency::Opaque,
+    );
+    let engine = CalendarEngine::new(cache(vec![event]), vec![account("local", true, None)], "UTC");
+    let snapshot = engine.snapshot(utc_ms(25, 9, 30));
+    assert!(snapshot.events.is_empty());
+    assert!(snapshot.next_event.is_none());
   }
 }

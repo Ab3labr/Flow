@@ -29,6 +29,7 @@ export function CalendarView({
   onRefresh,
   onJoin,
   onCloseSheet,
+  onImportStart,
   realMode = false,
 }: {
   snapshot: CalendarSnapshot | null;
@@ -42,6 +43,7 @@ export function CalendarView({
   onRefresh: () => void;
   onJoin: (event: CalendarEventView) => void;
   onCloseSheet?: () => void;
+  onImportStart?: () => void;
   realMode?: boolean;
 }) {
   const [connectOpen, setConnectOpen] = useState(false);
@@ -64,6 +66,7 @@ export function CalendarView({
   };
 
   const openEdit = (event: CalendarEventView) => {
+    if (!event.isEditable) return;
     onEdit(event);
     setEditor({ open: true, event });
   };
@@ -124,53 +127,62 @@ export function CalendarView({
               </div>
             ) : (
               <div className="notch-scroll min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-1">
-                {events.map((event) => (
-                  <div
-                    key={event.id}
-                    role="button"
-                    tabIndex={0}
-                    aria-label={`Edit ${event.title}`}
-                    onClick={() => openEdit(event)}
-                    onKeyDown={(key) => {
-                      if (key.key === "Enter" || key.key === " ") {
-                        key.preventDefault();
-                        openEdit(event);
+                {events.map((event) => {
+                  const editable = event.isEditable;
+                  return (
+                    <div
+                      key={event.id}
+                      role={editable ? "button" : undefined}
+                      tabIndex={editable ? 0 : undefined}
+                      aria-label={editable ? `Edit ${event.title}` : undefined}
+                      onClick={editable ? () => openEdit(event) : undefined}
+                      onKeyDown={
+                        editable
+                          ? (key) => {
+                              if (key.key === "Enter" || key.key === " ") {
+                                key.preventDefault();
+                                openEdit(event);
+                              }
+                            }
+                          : undefined
                       }
-                    }}
-                    className="flex h-[42px] w-full items-center rounded-xl border border-[#1f1f1f] bg-[#121212] px-2.5 text-left outline-none hover:border-white/20 focus-visible:ring-2 focus-visible:ring-white/70"
-                  >
-                    <span
-                      className="mr-2.5 h-6 w-[3px] shrink-0 rounded-full"
-                      style={{ backgroundColor: event.color }}
-                    />
-                    <span
-                      className="w-[52px] shrink-0 text-[11px] tabular-nums text-white/40"
-                      title={formatEventTime(event)}
+                      className={`flex h-[42px] w-full items-center rounded-xl border border-[#1f1f1f] bg-[#121212] px-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${
+                        editable ? "hover:border-white/20" : ""
+                      }`}
                     >
-                      {event.time}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-[11px] font-medium text-white">{event.title}</p>
-                      <p className="truncate text-[11px] text-white/40">
-                        {event.live ? "Live · " : ""}
-                        {event.detail}
-                      </p>
-                    </div>
-                    {hasJoinableMeeting(event) && (
                       <span
-                        onClick={(click) => click.stopPropagation()}
-                        onKeyDown={(key) => key.stopPropagation()}
+                        className="mr-2.5 h-6 w-[3px] shrink-0 rounded-full"
+                        style={{ backgroundColor: event.color }}
+                      />
+                      <span
+                        className="w-[52px] shrink-0 text-[11px] tabular-nums text-white/40"
+                        title={formatEventTime(event)}
                       >
-                        <JoinButton
-                          live={event.live}
-                          provider={event.meetingProvider}
-                          compact
-                          onClick={() => onJoin(event)}
-                        />
+                        {event.time}
                       </span>
-                    )}
-                  </div>
-                ))}
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-[11px] font-medium text-white">{event.title}</p>
+                        <p className="truncate text-[11px] text-white/40">
+                          {event.live ? "Live · " : ""}
+                          {event.detail}
+                        </p>
+                      </div>
+                      {hasJoinableMeeting(event) && (
+                        <span
+                          onClick={(click) => click.stopPropagation()}
+                          onKeyDown={(key) => key.stopPropagation()}
+                        >
+                          <JoinButton
+                            live={event.live}
+                            provider={event.meetingProvider}
+                            compact
+                            onClick={() => onJoin(event)}
+                          />
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -184,6 +196,7 @@ export function CalendarView({
           onConnect?.(provider);
           closeSheet();
         }}
+        onImportStart={onImportStart}
         realMode={realMode}
       />
       <CalendarEventEditor

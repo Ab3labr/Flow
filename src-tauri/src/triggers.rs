@@ -596,7 +596,10 @@ mod mouse_hook {
   /// are unpinned and keep their 400 ms leave-close instead.
   fn should_close(app: &tauri::AppHandle, x: i32, y: i32) -> bool {
     let state = app.state::<AppState>();
-    state.is_open() && state.is_pinned() && !state.panel_rect().contains(x, y)
+    state.is_open()
+      && state.is_pinned()
+      && !crate::window_mode::picker_active()
+      && !state.panel_rect().contains(x, y)
   }
 
   /// `WH_MOUSE_LL` callback. The click is never swallowed.

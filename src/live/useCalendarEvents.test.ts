@@ -116,6 +116,8 @@ test("useCalendarEvents subscribes before reading, filters today, and delegates 
     deleteEvent: async () => {},
     setAccountVisible: async () => {},
     setCalendarVisible: async () => {},
+    importLocalIcs: async () => {},
+    removeLocalImport: async () => {},
     join: async () => {},
   } as CalendarService;
 

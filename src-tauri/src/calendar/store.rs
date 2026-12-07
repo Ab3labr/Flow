@@ -141,7 +141,11 @@ fn cleanup_temp(path: &Path) {
   }
 }
 
-fn atomic_write(path: &Path, content: &str) -> Result<(), StoreError> {
+/// Writes through a uniquely named temp file and renames over the target.
+/// This gives atomic replacement against process crashes and failed writes;
+/// it does not fsync the file or directory, so it is not a power-loss
+/// durability guarantee.
+fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), StoreError> {
   let parent = path
     .parent()
     .ok_or_else(|| StoreError::Io("Missing calendar directory".to_string()))?;
@@ -162,6 +166,10 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), StoreError> {
     return Err(StoreError::Io(error.to_string()));
   }
   Ok(())
+}
+
+fn atomic_write(path: &Path, content: &str) -> Result<(), StoreError> {
+  atomic_write_bytes(path, content.as_bytes())
 }
 
 pub struct CalendarStore;
@@ -238,6 +246,13 @@ impl CalendarStore {
     if has_corruption(cache, CACHE_CORRUPT_CODE) {
       return Err(StoreError::StorageUnavailable(CACHE_FILE));
     }
+    let json = Self::cache_file_json(cache)?;
+    atomic_write(&config_dir.join(CACHE_FILE), &json)
+  }
+
+  /// Serializes the exact on-disk `cache.json` representation without writing.
+  /// Storage errors are runtime-only and intentionally excluded.
+  pub fn cache_file_json(cache: &CalendarCache) -> Result<String, StoreError> {
     let file = CacheFile {
       cache_events: cache.cache_events.clone(),
       tombstones: cache.tombstones.clone(),
@@ -245,8 +260,13 @@ impl CalendarStore {
       validators: cache.validators.clone(),
       next_local_id: cache.next_local_id,
     };
-    let json = serde_json::to_string(&file).map_err(|error| StoreError::Io(error.to_string()))?;
-    atomic_write(&config_dir.join(CACHE_FILE), &json)
+    serde_json::to_string(&file).map_err(|error| StoreError::Io(error.to_string()))
+  }
+
+  /// Atomically replaces a file with exact bytes. Used by the calendar
+  /// transaction journal and its verified rollback/roll-forward paths.
+  pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    atomic_write_bytes(path, bytes)
   }
 }
 

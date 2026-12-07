@@ -43,9 +43,9 @@ Calendar (Phase 6A)
   calendar list live in `CalendarAccountState` inside the runtime
   `CalendarSnapshot` and are never written to disk. Legacy settings that still
   carry a `status` field load with that unknown field ignored.
-- `calendar/local.json` (local events) and `calendar/cache.json`
-  (provider/ICS cache: canonical events, tombstones, sync cursors, validators,
-  local-ID counter) load independently. A corrupt file is renamed to
+- `local.json` (local events) and `cache.json` (provider/ICS cache: canonical
+  events, tombstones, sync cursors, validators, local-ID counter) at
+  `app_config_dir()` load independently. A corrupt file is renamed to
   `<name>.corrupt-<unix_nanos>` when possible, otherwise left untouched; its
   original bytes are never overwritten with an empty file and the other file
   stays usable. Each failure surfaces its own `CalendarRuntimeError`
@@ -246,7 +246,7 @@ Backend
   event dates need `chrono::NaiveDate` with stable `YYYY-MM-DD` serde support;
   the crate was already present in `Cargo.lock` transitively, so this enables
   the `serde` feature rather than adding a new date library.
-- chrono-tz 0.10: floating/named-timezone instants require the IANA timezone
+- chrono-tz 0.10.4: floating/named-timezone instants require the IANA timezone
   database; the caller supplies the timezone id and no OS timezone dependency
   is added.
 

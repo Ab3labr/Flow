@@ -624,3 +624,47 @@ fn phase6a_open_url_rejects_non_https() {
     // Command-level validation too.
     assert!(float_lib::calendar::state::calendar_open_url("http://example.com".to_string()).is_err());
 }
+
+#[test]
+fn local_meeting_links_are_extracted_with_safe_https_provider_detection() {
+    let dir = temp_dir("meeting-links");
+    let mut state = CalendarState::new(dir.clone()).unwrap();
+    let mut input = draft("Project sync", 1_764_000_000_000);
+    input.location = Some("https://meet.google.com/abc-defg-hij".to_string());
+    input.description = Some("Fallback https://zoom.us/j/123456789".to_string());
+
+    let created = state
+        .mutate_local(|adapter, _| adapter.create(input).map(|_| ()))
+        .unwrap();
+    let event = created.events.iter().find(|event| event.title == "Project sync").unwrap();
+    assert_eq!(
+        event.meeting_url.as_deref(),
+        Some("https://meet.google.com/abc-defg-hij")
+    );
+    assert_eq!(
+        event.meeting_provider,
+        Some(float_lib::calendar::model::MeetingProvider::GoogleMeet)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_unsafe_and_unrelated_links_do_not_create_meetings() {
+    let dir = temp_dir("meeting-links-unsafe");
+    let mut state = CalendarState::new(dir.clone()).unwrap();
+    let mut input = draft("Project sync", 1_764_000_000_000);
+    input.location = Some("http://meet.google.com/insecure".to_string());
+    input.description = Some(
+        "javascript:alert('https://meet.google.com/bad') https://example.com/meeting".to_string(),
+    );
+
+    let created = state
+        .mutate_local(|adapter, _| adapter.create(input).map(|_| ()))
+        .unwrap();
+    let event = created.events.iter().find(|event| event.title == "Project sync").unwrap();
+    assert_eq!(event.meeting_url, None);
+    assert_eq!(event.meeting_provider, None);
+
+    let _ = fs::remove_dir_all(&dir);
+}

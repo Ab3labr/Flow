@@ -164,6 +164,12 @@ async function click(target: Element): Promise<void> {
   });
 }
 
+async function flush(): Promise<void> {
+  await React.act(async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  });
+}
+
 async function setValue(target: HTMLInputElement, value: string): Promise<void> {
   const setter = Object.getOwnPropertyDescriptor(
     dom.window.HTMLInputElement.prototype,
@@ -425,5 +431,197 @@ test("Settings calendar row toggles call setCalendarVisible", async () => {
     assert.equal(view.container.textContent?.includes("Disconnect"), false);
   } finally {
     await view.unmount();
+  }
+});
+
+test("imported event does not open the editor", async () => {
+  const edits: string[] = [];
+  const imported = event("imported", {
+    title: "Imported event",
+    isEditable: false,
+  });
+  const view = await mount(
+    CalendarView,
+    baseProps({
+      events: [imported],
+      onEdit: (value: CalendarEventView) => edits.push(value.id),
+    }),
+  );
+  try {
+    assert.equal(view.container.querySelector('[aria-label="Edit Imported event"]'), null);
+    const row = view.container.querySelector<HTMLElement>(
+      "[data-calendar-body] .notch-scroll > div",
+    );
+    assert.ok(row);
+    assert.ok(row!.textContent?.includes("Imported event"));
+    await click(row!);
+    assert.deepEqual(edits, []);
+    assert.equal(view.container.querySelector('input[aria-label="Title"]'), null);
+    assert.equal(view.container.textContent?.includes("Edit event"), false);
+  } finally {
+    await view.unmount();
+  }
+});
+
+function localImportedSnapshot(): CalendarSnapshot {
+  return snapshot({
+    accounts: [
+      {
+        id: "local",
+        status: "synced",
+        lastSyncedAt: null,
+        error: null,
+        calendars: [
+          { id: "local", name: "Local calendar", color: "#a970ff", visible: true },
+          {
+            id: "ics-import-7",
+            name: "Imported calendar 7",
+            color: "#a970ff",
+            visible: true,
+          },
+        ],
+      },
+    ],
+  });
+}
+
+function settingsProps(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    settings: DEFAULT_NOTCH_SETTINGS,
+    snapshot: localImportedSnapshot(),
+    hotkeyFailures: { notes: null, next: null, prev: null },
+    onChange: () => {},
+    onConnect: () => {},
+    onToggleAccount: () => {},
+    onDisconnect: () => {},
+    onReconnect: () => {},
+    onToggleCalendar: () => {},
+    onRefresh: () => {},
+    realMode: true,
+    ...overrides,
+  };
+}
+
+test("real settings shows Remove only for imported calendars", async () => {
+  const removed: string[] = [];
+  const view = await mount(
+    SettingsView,
+    settingsProps({
+      onRemoveImport: (calendarId: string) => {
+        removed.push(calendarId);
+      },
+    }),
+  );
+  try {
+    const removeButtons = buttons(view.container, "Remove");
+    assert.equal(removeButtons.length, 1);
+    assert.ok(view.container.textContent?.includes("Local calendar"));
+    await click(removeButtons[0]);
+    await flush();
+    assert.deepEqual(removed, ["ics-import-7"]);
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("removal failure shows a generic error without sensitive details", async () => {
+  const view = await mount(
+    SettingsView,
+    settingsProps({
+      onRemoveImport: async () => {
+        throw new Error("C:\\Users\\test\\private.ics failed");
+      },
+    }),
+  );
+  try {
+    await click(buttons(view.container, "Remove")[0]);
+    await flush();
+    const text = view.container.textContent ?? "";
+    assert.ok(text.includes("That imported calendar could not be removed. Try again."));
+    assert.equal(text.includes("C:\\Users"), false);
+    assert.equal(text.includes("private.ics"), false);
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("Calendar picker forwards native picker lifecycle protection", async () => {
+  const services = (await vite.ssrLoadModule("/src/services/index.ts")) as typeof import("../services");
+  const originalImport = services.calendarReadService.importLocalIcs;
+  services.calendarReadService.importLocalIcs = async () => undefined;
+  let pickerStarts = 0;
+  const view = await mount(CalendarView, {
+    snapshot: null,
+    events: [],
+    onAdd: () => {},
+    onConnect: () => {},
+    onEdit: () => {},
+    onSave: () => {},
+    onDelete: () => {},
+    onToggleCalendar: () => {},
+    onRefresh: () => {},
+    onJoin: () => {},
+    onImportStart: () => {
+      pickerStarts += 1;
+    },
+    realMode: true,
+  });
+  try {
+    await click(buttons(view.container, "Connect calendar")[0]);
+    await click(buttons(view.container, "Import .ics file")[0]);
+    await flush();
+    assert.equal(pickerStarts, 1);
+  } finally {
+    services.calendarReadService.importLocalIcs = originalImport;
+    await view.unmount();
+  }
+});
+
+test("all-day inclusive end uses local calendar-day subtraction across DST", async () => {
+  const { CalendarEventEditor } = (await vite.ssrLoadModule(
+    "/src/components/CalendarEventEditor.tsx",
+  )) as typeof import("./CalendarEventEditor");
+  const previousTz = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  try {
+    // America/New_York spring-forward: March 7 + one calendar day is March 8;
+    // absolute 24-hour subtraction incorrectly lands on March 7.
+    const startsAt = new Date(2026, 2, 7, 0, 0, 0, 0).getTime();
+    const endsAt = new Date(2026, 2, 9, 0, 0, 0, 0).getTime();
+    const imported = event("dst", {
+      title: "Spring all-day",
+      allDay: true,
+      startsAt,
+      endsAt,
+      isEditable: true,
+    });
+    let saved: { id: string | null; draft: LocalEventDraft } | null = null;
+    const view = await mount(CalendarEventEditor, {
+      open: true,
+      event: imported,
+      onClose: () => {},
+      onSave: (id: string | null, draft: LocalEventDraft) => {
+        saved = { id, draft };
+      },
+      onDelete: () => {},
+    });
+    try {
+      const startInput = view.container.querySelector<HTMLInputElement>('input[aria-label="Start"]');
+      const endInput = view.container.querySelector<HTMLInputElement>('input[aria-label="End"]');
+      assert.ok(startInput);
+      assert.ok(endInput);
+      assert.equal(startInput.value, "2026-03-07");
+      assert.equal(endInput.value, "2026-03-08");
+      await click(buttons(view.container, "Save")[0]);
+      const savedValue = saved as { id: string | null; draft: LocalEventDraft } | null;
+      assert.ok(savedValue);
+      assert.equal(savedValue.draft.endMs, Date.UTC(2026, 2, 9, 0, 0, 0, 0));
+      assert.equal(savedValue.draft.startMs, Date.UTC(2026, 2, 7, 0, 0, 0, 0));
+    } finally {
+      await view.unmount();
+    }
+  } finally {
+    if (previousTz === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTz;
   }
 });

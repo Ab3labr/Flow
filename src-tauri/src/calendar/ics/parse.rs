@@ -21,6 +21,7 @@ pub const PARSED_SOURCE_ID: &str = "file-import-parsed";
 const DATE_FORMAT: &str = "%Y%m%d";
 const DATETIME_FORMAT: &str = "%Y%m%dT%H%M%S";
 const UTC_DATETIME_FORMAT: &str = "%Y%m%dT%H%M%SZ";
+const DAY_MS: i64 = 86_400_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
@@ -510,19 +511,41 @@ fn map_recurrence_error(error: icalendar::RecurrenceError) -> ParseError {
   }
 }
 
+/// Whether an occurrence overlaps the import window. Timed occurrences must
+/// start inside it; all-day occurrences may have started earlier as long as
+/// they have not ended, so a same-day all-day event still imports at midday.
+fn within_window(
+  start_ms: i64,
+  all_day_days: i64,
+  window_start_ms: i64,
+  window_end_ms: i64,
+) -> bool {
+  if all_day_days > 0 {
+    let end_ms = start_ms.saturating_add(all_day_days.saturating_mul(DAY_MS));
+    start_ms < window_end_ms && end_ms > window_start_ms
+  } else {
+    start_ms >= window_start_ms && start_ms < window_end_ms
+  }
+}
+
 fn expand_occurrences(
   calendar_event: &CalendarEvent<'_>,
   window_start_ms: i64,
   window_end_ms: i64,
+  all_day_days: i64,
 ) -> Result<Vec<DateTime<RecurrenceTz>>, ParseError> {
   let recurrence = calendar_event
     .get_recurrence()
     .map_err(map_recurrence_error)?;
   let tz = recurrence.get_dt_start().timezone();
+  // A multi-day all-day event can have started before `now` and still be
+  // running, so probe back by its length instead of dropping it.
+  let probe_floor_ms =
+    window_start_ms.saturating_sub(all_day_days.saturating_mul(DAY_MS));
   // rrule's DateTime<Tz> has no saturating_sub, so build the inclusive probe
   // from the already-saturating millisecond value before applying `.after`.
   let window_start_probe =
-    DateTime::<Utc>::from_timestamp_millis(window_start_ms.saturating_sub(1))
+    DateTime::<Utc>::from_timestamp_millis(probe_floor_ms.saturating_sub(1))
       .ok_or(ParseError::InvalidCalendar)?
       .with_timezone(&tz);
   let window_end = DateTime::<Utc>::from_timestamp_millis(window_end_ms)
@@ -539,8 +562,12 @@ fn expand_occurrences(
     .dates
     .into_iter()
     .filter(|date| {
-      let ms = date.timestamp_millis();
-      ms >= window_start_ms && ms < window_end_ms
+      within_window(
+        date.timestamp_millis(),
+        all_day_days,
+        window_start_ms,
+        window_end_ms,
+      )
     })
     .collect();
   if dates.len() > usize::from(MAX_OCCURRENCES_PER_SERIES) {
@@ -612,7 +639,11 @@ fn stored_event(
     visibility: fields.visibility,
     timing,
     recurrence,
-    meeting: None,
+    meeting: crate::calendar::meetings::extract_meeting_url(
+      fields.url.as_deref(),
+      fields.location.as_deref(),
+      fields.description.as_deref(),
+    ),
     source_updated_at: fields.source_updated_at,
   }
 }
@@ -685,7 +716,12 @@ pub fn parse_ics(
   for (uid, master) in &masters {
     if master.cancelled {
       let start_ms = master.timing.start.instant_ms;
-      if start_ms >= window_start_ms && start_ms < window_end_ms {
+      if within_window(
+        start_ms,
+        master.timing.all_day_days,
+        window_start_ms,
+        window_end_ms,
+      ) {
         tombstones.push(tombstone_key(uid, &master.timing.start.raw));
       }
       continue;
@@ -697,7 +733,12 @@ pub fn parse_ics(
           && candidate.properties().get("RECURRENCE-ID").is_none()
       })
       .ok_or(ParseError::InvalidCalendar)?;
-    let dates = expand_occurrences(&calendar_event, window_start_ms, window_end_ms)?;
+    let dates = expand_occurrences(
+      &calendar_event,
+      window_start_ms,
+      window_end_ms,
+      master.timing.all_day_days,
+    )?;
     for date in dates {
       let timing = master.timing.occurrence_timing(&date)?;
       let event = stored_event(
@@ -720,7 +761,12 @@ pub fn parse_ics(
       .as_ref()
       .ok_or(ParseError::InvalidCalendar)?;
     let target_ms = recurrence_id.instant_ms;
-    let target_in_window = target_ms >= window_start_ms && target_ms < window_end_ms;
+    let target_in_window = within_window(
+      target_ms,
+      exception.timing.all_day_days,
+      window_start_ms,
+      window_end_ms,
+    );
     if exception.cancelled {
       if target_in_window {
         occurrences.retain(|occurrence| {
@@ -734,7 +780,12 @@ pub fn parse_ics(
     // outside the window, the in-window original occurrence is suppressed
     // instead of being restored or replaced by an out-of-window event.
     let actual_start = exception.timing.start.instant_ms;
-    if actual_start < window_start_ms || actual_start >= window_end_ms {
+    if !within_window(
+      actual_start,
+      exception.timing.all_day_days,
+      window_start_ms,
+      window_end_ms,
+    ) {
       if target_in_window {
         occurrences.retain(|occurrence| {
           occurrence.uid != exception.uid || occurrence.target_ms != target_ms
@@ -1221,6 +1272,46 @@ END:VCALENDAR\r\n";
       .unwrap()
       .timestamp_millis();
     assert_eq!(snapshot.events[0].starts_at, expected);
+  }
+
+  #[test]
+  fn all_day_event_started_today_is_imported_at_midday() {
+    let ics = "BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+PRODID:-//Float//Tests//EN\r\n\
+BEGIN:VEVENT\r\n\
+UID:today-all-day-1\r\n\
+DTSTAMP:20261204T000000Z\r\n\
+DTSTART;VALUE=DATE:20261204\r\n\
+DTEND;VALUE=DATE:20261205\r\n\
+SUMMARY:Today all day\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+    let parsed = parse_ics(ics.as_bytes(), utc_ms(2026, 12, 4, 12, 0), IMPORT_HORIZON_DAYS).unwrap();
+    assert_eq!(parsed.events.len(), 1);
+    match &parsed.events[0].timing {
+      EventTiming::AllDay { start_date, .. } => {
+        assert_eq!(*start_date, NaiveDate::from_ymd_opt(2026, 12, 4).unwrap());
+      }
+      EventTiming::Timed { .. } => panic!("expected all-day event"),
+    }
+  }
+
+  #[test]
+  fn all_day_event_that_ended_before_now_is_still_skipped() {
+    let ics = "BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+PRODID:-//Float//Tests//EN\r\n\
+BEGIN:VEVENT\r\n\
+UID:yesterday-all-day-1\r\n\
+DTSTAMP:20261204T000000Z\r\n\
+DTSTART;VALUE=DATE:20261203\r\n\
+DTEND;VALUE=DATE:20261204\r\n\
+SUMMARY:Yesterday all day\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+    let parsed = parse_ics(ics.as_bytes(), utc_ms(2026, 12, 4, 12, 0), IMPORT_HORIZON_DAYS).unwrap();
+    assert!(parsed.events.is_empty());
   }
 
   #[test]

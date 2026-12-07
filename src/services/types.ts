@@ -266,6 +266,8 @@ export type CalendarService = {
   deleteEvent(id: string): Promise<void>;
   setAccountVisible(id: string, visible: boolean): Promise<void>;
   setCalendarVisible(accountId: string, calendarId: string, visible: boolean): Promise<void>;
+  importLocalIcs(): Promise<void>;
+  removeLocalImport(calendarId: string): Promise<void>;
   join(url: string): Promise<void>;
 };
 

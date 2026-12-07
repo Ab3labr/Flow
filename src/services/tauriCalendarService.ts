@@ -181,6 +181,9 @@ export function createTauriCalendarService(
         calendarId,
         visible,
       }),
+    importLocalIcs: () => runSnapshotCommand("calendar_import_local_ics"),
+    removeLocalImport: (calendarId: string) =>
+      runSnapshotCommand("calendar_remove_local_import", { calendarId }),
     join: async (url: string) => {
       if (!isHttpsUrl(url)) throw new Error("Only https:// URLs are allowed");
       await deps.invoke("calendar_open_url", { url });

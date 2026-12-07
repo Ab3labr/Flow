@@ -6,3 +6,4 @@ pub mod model;
 pub mod reminders;
 pub mod state;
 pub mod store;
+pub mod transaction;
