@@ -8,6 +8,8 @@ import type {
   PrivacyState,
   TimerSnapshot,
   Track,
+  WeatherLocation,
+  WeatherSnapshot,
 } from "./types";
 
 type AppSettings = {
@@ -67,6 +69,15 @@ export const powerService = {
       powerListeners.delete(handler);
     };
   },
+  /** One-shot startup reading; events only arrive on a later change. */
+  snapshot: async (): Promise<PowerState | null> => {
+    try {
+      return await invoke<PowerState | null>("power_snapshot");
+    } catch (error) {
+      debugLog(`[power] snapshot failed: ${String(error)}`);
+      return null;
+    }
+  },
 };
 
 /** Rust emits `privacy-state` only for new mic/camera usage starts. */
@@ -107,6 +118,7 @@ type MediaPayload = {
   durationMs: number | null;
   artDataUrl: string | null;
   isMusicApp: boolean;
+  isBrowser: boolean;
   albumTitle: string | null;
   capturedAtMs: number;
 };
@@ -128,6 +140,7 @@ function toTrack(payload: MediaPayload): Track {
     colors: ["#3a3a3a", "#242424", "#141414"],
     artDataUrl: payload.artDataUrl,
     isMusicApp: payload.isMusicApp,
+    isBrowser: payload.isBrowser,
     albumTitle: payload.albumTitle,
     playing: payload.playing,
     playbackRate: payload.playbackRate,
@@ -258,6 +271,20 @@ async function timerCommand(
   }
 }
 
+/**
+ * Weather lives entirely in Rust: the webview never contacts Open-Meteo and the
+ * backend refuses both calls while Weather is off or no city is saved.
+ */
+export const weatherService = {
+  search: (query: string): Promise<WeatherLocation[]> =>
+    invoke<WeatherLocation[]>("weather_search", { query }),
+  get: (force = false): Promise<WeatherSnapshot> =>
+    invoke<WeatherSnapshot>("weather_snapshot", { force }),
+  openAttribution: async (): Promise<void> => {
+    await invoke<void>("weather_open_attribution");
+  },
+};
+
 export const timerService = {
   getPresets: (): number[] => TIMER_PRESETS,
   get: async (): Promise<TimerSnapshot | null> => {
@@ -283,102 +310,69 @@ export const timerService = {
   restart: (): Promise<TimerSnapshot | null> => timerCommand("timer_restart"),
 };
 
-/** Rust emits `notes-changed` after its own writes and deletes. */
-let notesStarted: Promise<void> | null = null;
-const notesListeners = new Set<() => void>();
-
-function ensureNotesStarted(): Promise<void> {
-  if (!notesStarted) {
-    notesStarted = registerTauriListener(
-      listen("notes-changed", () => {
-        for (const listener of notesListeners) listener();
-      }),
-    ).then(() => {
-      debugLog("[ui] listener registered: notes-changed");
-    });
+/**
+ * Notes are session-only: in-memory for this app launch, never read from or
+ * written to disk. A fresh launch starts with an empty store. This avoids
+ * stale disk watcher/autosave races and leaves no hidden retained notes.
+ */
+type SessionNote = { id: string; title: string; body: string; modifiedMs: number };
+let sessionNotes: SessionNote[] = [];
+let noteSeq = 0;
+const notesListeners = new Set<(event: string) => void>();
+function emitNotesChanged(): void {
+  for (const listener of notesListeners) {
+    try {
+      listener("notes-changed");
+    } catch {
+      // Keep other listeners alive.
+    }
   }
-  return notesStarted;
 }
 
-/** Notes service: real mode uses Tauri commands, mock mode uses localStorage. */
 export const notesService = {
-  /** Refresh the recent list after a native notes write or delete. */
   subscribe: (handler: (event: string) => void): (() => void) => {
-    void ensureNotesStarted().catch(() => undefined);
-    const listener = () => handler("notes-changed");
-    notesListeners.add(listener);
+    notesListeners.add(handler);
     return () => {
-      notesListeners.delete(listener);
+      notesListeners.delete(handler);
     };
   },
-  /** Real mode: list notes from the notes folder. */
-  list: async (): Promise<Array<{ id: string; title: string; modifiedMs: number }>> => {
-    if (import.meta.env.VITE_USE_MOCK) {
-      return mockNoteList();
-    }
-    return invoke<Array<{ id: string; title: string; modifiedMs: number }>>("notes_list")
-      .then((results) => results.sort((a, b) => b.modifiedMs - a.modifiedMs));
-  },
-  /** Real mode: get a note by id. */
+  list: async (): Promise<Array<{ id: string; title: string; modifiedMs: number }>> =>
+    [...sessionNotes]
+      .sort((a, b) => b.modifiedMs - a.modifiedMs)
+      .map(({ id, title, modifiedMs }) => ({ id, title, modifiedMs })),
   get: async (id: string): Promise<{ id: string; title: string; body: string; modifiedMs: number }> => {
-    if (import.meta.env.VITE_USE_MOCK) {
-      return mockNoteGet(id);
-    }
-    return invoke<{ id: string; title: string; body: string; modifiedMs: number }>("notes_get", { id })
-      .then((note) => note);
+    const note = sessionNotes.find((entry) => entry.id === id);
+    if (!note) throw new Error("Note not found");
+    return { ...note };
   },
-  /** Real mode: save a note. */
-  save: async (id: string | null, title: string, body: string): Promise<{ id: string | null; modifiedMs: number }> => {
-    if (import.meta.env.VITE_USE_MOCK) {
-      return mockNoteSave(id, title, body);
+  save: async (
+    id: string | null,
+    title: string,
+    body: string,
+  ): Promise<{ id: string | null; modifiedMs: number }> => {
+    const modifiedMs = Date.now();
+    const existing = id ? sessionNotes.find((entry) => entry.id === id) : null;
+    if (existing) {
+      existing.title = title;
+      existing.body = body;
+      existing.modifiedMs = modifiedMs;
+      emitNotesChanged();
+      return { id: existing.id, modifiedMs };
     }
-    return invoke<{ id: string | null; modifiedMs: number }>("notes_save", { id, title, body });
+    const created: SessionNote = { id: id ?? `session-note-${++noteSeq}`, title, body, modifiedMs };
+    sessionNotes = [created, ...sessionNotes.filter((entry) => entry.id !== created.id)];
+    emitNotesChanged();
+    return { id: created.id, modifiedMs };
   },
-  /** Real mode: delete a note. */
   delete: async (id: string): Promise<void> => {
-    if (import.meta.env.VITE_USE_MOCK) {
-      mockNoteDelete(id);
-      return;
-    }
-    await invoke<void>("notes_delete", { id });
+    sessionNotes = sessionNotes.filter((entry) => entry.id !== id);
+    emitNotesChanged();
   },
-  /** Real mode: open the notes folder. */
-  openFolder: async (): Promise<void> => {
-    if (import.meta.env.VITE_USE_MOCK) {
-      // no-op in mock mode
-      return;
-    }
-    await invoke<void>("notes_open_folder");
+  remove: async (id: string): Promise<void> => {
+    sessionNotes = sessionNotes.filter((entry) => entry.id !== id);
+    emitNotesChanged();
   },
-  /** Real mode: reveal one note with Explorer's selection. */
-  reveal: async (id: string): Promise<void> => {
-    if (import.meta.env.VITE_USE_MOCK) {
-      return;
-    }
-    await invoke<void>("notes_reveal", { id });
-  },
-  /** Real mode: get the notes folder path. */
-  folderPath: async (): Promise<string> => {
-    if (import.meta.env.VITE_USE_MOCK) {
-      return "Documents/Float Notes";
-    }
-    return invoke<string>("notes_folder_path");
-  },
+  // Session-only: no persistent notes folder is exposed.
+  openFolder: async (): Promise<void> => undefined,
+  folderPath: async (): Promise<string> => "",
 };
-
-/** Mock note operations using localStorage. */
-function mockNoteList(): Array<{ id: string; title: string; modifiedMs: number }> {
-  return [];
-}
-
-function mockNoteGet(id: string): Promise<{ id: string; title: string; body: string; modifiedMs: number }> {
-  return Promise.resolve({ id, title: "", body: "", modifiedMs: 0 });
-}
-
-function mockNoteSave(id: string | null, title: string, body: string): Promise<{ id: string | null; modifiedMs: number }> {
-  return Promise.resolve({ id, modifiedMs: Date.now() });
-}
-
-function mockNoteDelete(id: string): void {
-  // no-op in mock mode
-}

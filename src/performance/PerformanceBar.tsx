@@ -123,8 +123,13 @@ export function fpsStatusMessage(status: FpsStatus): string {
 }
 
 function alignClass(position: OverlayPosition): string {
-  const vertical = position.startsWith("top") ? "items-start" : "items-end";
-  const horizontal = position.endsWith("Left") ? "justify-start" : "justify-end";
+  const vertical = position.startsWith("top") ? "items-center" : "items-end";
+  const horizontal =
+    position === "topCenter"
+      ? "justify-center"
+      : position.endsWith("Left")
+        ? "justify-start"
+        : "justify-end";
   return `${vertical} ${horizontal}`;
 }
 

@@ -67,6 +67,10 @@ function initialValues(event: CalendarEventView | null) {
   };
 }
 
+/** Fixed copy only: a rejected command may carry a local path. */
+export const SAVE_EVENT_ERROR = "Couldn't save event. Try again.";
+export const DELETE_EVENT_ERROR = "Couldn't delete event. Try again.";
+
 export function CalendarEventEditor({
   open,
   event,
@@ -77,8 +81,8 @@ export function CalendarEventEditor({
   open: boolean;
   event: CalendarEventView | null;
   onClose: () => void;
-  onSave: (id: string | null, draft: LocalEventDraft) => void;
-  onDelete: (event: CalendarEventView) => void;
+  onSave: (id: string | null, draft: LocalEventDraft) => Promise<void> | void;
+  onDelete: (event: CalendarEventView) => Promise<void> | void;
 }) {
   const [title, setTitle] = useState("");
   const [allDay, setAllDay] = useState(false);
@@ -87,6 +91,7 @@ export function CalendarEventEditor({
   const [description, setDescription] = useState("");
   const [location, setLocation] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState<"save" | "delete" | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -98,9 +103,11 @@ export function CalendarEventEditor({
     setDescription(values.description);
     setLocation(values.location);
     setError(null);
+    setPending(null);
   }, [open, event]);
 
-  const save = () => {
+  const save = async () => {
+    if (pending) return;
     if (!title.trim()) {
       setError("Add a title");
       return;
@@ -117,21 +124,38 @@ export function CalendarEventEditor({
       setError("End must be after start");
       return;
     }
-    onSave(event?.id ?? null, {
-      title: title.trim(),
-      startMs,
-      endMs,
-      allDay,
-      description: description.trim() || null,
-      location: location.trim() || null,
-    });
-    onClose();
+    setError(null);
+    setPending("save");
+    try {
+      await onSave(event?.id ?? null, {
+        title: title.trim(),
+        startMs,
+        endMs,
+        allDay,
+        description: description.trim() || null,
+        location: location.trim() || null,
+      });
+      onClose();
+    } catch {
+      // The backend rejected the write: keep the form open with the typed values.
+      setError(SAVE_EVENT_ERROR);
+    } finally {
+      setPending(null);
+    }
   };
 
-  const remove = () => {
-    if (!event) return;
-    onDelete(event);
-    onClose();
+  const remove = async () => {
+    if (!event || pending) return;
+    setError(null);
+    setPending("delete");
+    try {
+      await onDelete(event);
+      onClose();
+    } catch {
+      setError(DELETE_EVENT_ERROR);
+    } finally {
+      setPending(null);
+    }
   };
 
   const inputClass =
@@ -144,9 +168,9 @@ export function CalendarEventEditor({
           initial={{ opacity: 0, y: 8, filter: "blur(5px)" }}
           animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
           exit={{ opacity: 0, y: 6, filter: "blur(5px)" }}
-          className="absolute inset-0 z-40 rounded-[14px] border border-[#1f1f1f] bg-[#121212] p-3"
+          className="absolute inset-0 z-40 flex flex-col overflow-hidden rounded-[14px] border border-[#1f1f1f] bg-[#121212] p-3"
         >
-          <div className="flex h-6 items-center justify-between">
+          <div className="flex h-6 shrink-0 items-center justify-between">
             <p className="text-[13px] font-semibold text-white">
               {event ? "Edit event" : "Add event"}
             </p>
@@ -158,7 +182,7 @@ export function CalendarEventEditor({
               <X className="h-3.5 w-3.5" />
             </PressButton>
           </div>
-          <div className="mt-1 space-y-1.5">
+          <div className="notch-scroll mt-1 min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
             <input
               aria-label="Title"
               value={title}
@@ -210,29 +234,36 @@ export function CalendarEventEditor({
               placeholder="Location or meeting link"
               className={inputClass}
             />
-            {error && <p className="text-[10px] text-[#ff453a]">{error}</p>}
-            <div className="flex items-center justify-end gap-2 pt-0.5">
-              {event && (
-                <PressButton
-                  onClick={remove}
-                  className="h-7 rounded-full px-3 text-[11px] text-[#ff453a] hover:bg-white/[0.06]"
-                >
-                  Delete
-                </PressButton>
-              )}
+            {error && (
+              <p role="alert" className="text-[10px] leading-3 text-[#ff453a]">
+                {error}
+              </p>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center justify-end gap-2 pt-1">
+            {event && (
               <PressButton
-                onClick={onClose}
-                className="h-7 rounded-full px-3 text-[11px] text-white/55 hover:bg-white/[0.06]"
+                onClick={() => void remove()}
+                disabled={pending != null}
+                className="h-7 rounded-full px-3 text-[11px] text-[#ff453a] hover:bg-white/[0.06] disabled:opacity-50"
               >
-                Cancel
+                {pending === "delete" ? "Deleting…" : "Delete"}
               </PressButton>
-              <PressButton
-                onClick={save}
-                className="h-7 rounded-full bg-white px-4 text-[11px] font-semibold text-black hover:bg-white/85"
-              >
-                Save
-              </PressButton>
-            </div>
+            )}
+            <PressButton
+              onClick={onClose}
+              disabled={pending != null}
+              className="h-7 rounded-full px-3 text-[11px] text-white/55 hover:bg-white/[0.06] disabled:opacity-50"
+            >
+              Cancel
+            </PressButton>
+            <PressButton
+              onClick={() => void save()}
+              disabled={pending != null}
+              className="h-7 rounded-full bg-white px-4 text-[11px] font-semibold text-black hover:bg-white/85 disabled:opacity-60"
+            >
+              {pending === "save" ? "Saving…" : "Save"}
+            </PressButton>
           </div>
         </motion.div>
       )}

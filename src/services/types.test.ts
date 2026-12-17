@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { DEFAULT_NOTCH_SETTINGS } from "./types.ts";
 import type {
   CalendarAccountMeta,
   CalendarEventView,
@@ -20,8 +21,11 @@ const account: CalendarAccountMeta = {
   sourceRef: null,
 };
 
-test("persisted account metadata carries no runtime status or error", () => {
-  assert.equal(account.provider, "local");
+test("browser media is off by default and keeps its opt-in setting", () => {
+  assert.equal(DEFAULT_NOTCH_SETTINGS.compactBrowserMedia, false);
+});
+
+test("persisted account metadata carries no runtime status or error", () => {  assert.equal(account.provider, "local");
   assert.equal("status" in account, false);
   assert.equal("error" in account, false);
   assert.deepEqual(account.calendarNames, { local: "Local calendar" });
@@ -166,4 +170,30 @@ test("snapshot exposes file-scoped storage errors", () => {
     snapshot.storageErrors[0].quarantineFileName,
     "local.json.corrupt-1764000000000000000",
   );
+});
+
+test("hover and double-alt activation settings default on and stay independent", () => {
+  assert.equal(DEFAULT_NOTCH_SETTINGS.topEdge, true);
+  assert.equal(DEFAULT_NOTCH_SETTINGS.altAlt, true);
+
+  const disabledHover = { ...DEFAULT_NOTCH_SETTINGS, topEdge: false };
+  assert.equal(disabledHover.topEdge, false);
+  assert.equal(disabledHover.altAlt, true);
+
+  const disabledAlt = { ...DEFAULT_NOTCH_SETTINGS, altAlt: false };
+  assert.equal(disabledAlt.topEdge, true);
+  assert.equal(disabledAlt.altAlt, false);
+
+  const bothOff = { ...DEFAULT_NOTCH_SETTINGS, topEdge: false, altAlt: false };
+  assert.equal(bothOff.topEdge, false);
+  assert.equal(bothOff.altAlt, false);
+});
+
+test("older settings missing hover/alt keys fall back to defaults", () => {
+  const old = { ...DEFAULT_NOTCH_SETTINGS } as Record<string, unknown>;
+  delete old.topEdge;
+  delete old.altAlt;
+  const loaded = { ...DEFAULT_NOTCH_SETTINGS, ...(old as Partial<typeof DEFAULT_NOTCH_SETTINGS>) };
+  assert.equal(loaded.topEdge, true);
+  assert.equal(loaded.altAlt, true);
 });

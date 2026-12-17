@@ -11,7 +11,8 @@ use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
 /// Extra height below the panel (shadow bleed).
 pub const PANEL_BLEED: f64 = 40.0;
-pub const OPEN_WIDTH: f64 = 560.0;
+/// Total horizontal shadow bleed around the open panel (40 px each side).
+pub const PANEL_BLEED_X: f64 = 80.0;
 /// Total transparent margin around the compact bar (16 px each side).
 pub const PILL_MARGIN_X: f64 = 32.0;
 /// Transparent margin below the compact bar (room for the glow).
@@ -272,7 +273,8 @@ impl TriggerKind {
   }
 }
 
-/// Panel rect centered on the monitor's top edge, in physical px.
+/// Panel rect centered on the monitor's top edge at the default width.
+#[cfg(test)]
 pub fn panel_screen_rect(
   panel_height: f64,
   monitor_x: i32,
@@ -280,7 +282,26 @@ pub fn panel_screen_rect(
   monitor_width: u32,
   scale_factor: f64,
 ) -> PanelRect {
-  let width = (PANEL_WIDTH_LOGICAL * scale_factor).round() as i32;
+  panel_screen_rect_with_width(
+    PANEL_WIDTH_LOGICAL,
+    panel_height,
+    monitor_x,
+    monitor_y,
+    monitor_width,
+    scale_factor,
+  )
+}
+
+/// Panel rect centered on the monitor's top edge for an explicit logical width.
+pub fn panel_screen_rect_with_width(
+  panel_width: f64,
+  panel_height: f64,
+  monitor_x: i32,
+  monitor_y: i32,
+  monitor_width: u32,
+  scale_factor: f64,
+) -> PanelRect {
+  let width = (panel_width.max(0.0) * scale_factor).round() as i32;
   let height = (panel_height.max(0.0) * scale_factor).round() as i32;
   PanelRect {
     x: monitor_x + (monitor_width as i32 - width) / 2,
@@ -329,7 +350,13 @@ impl UiMode {
     }
   }
 
-  fn logical_size(self, panel_height: f64, bar_width: f64, bar_height: f64) -> (f64, f64) {
+  fn logical_size(
+    self,
+    panel_width: f64,
+    panel_height: f64,
+    bar_width: f64,
+    bar_height: f64,
+  ) -> (f64, f64) {
     match self {
       Self::Idle => (IDLE_WIDTH, IDLE_HEIGHT),
       Self::Pill => {
@@ -345,7 +372,10 @@ impl UiMode {
         };
         (width + PILL_MARGIN_X, height + PILL_MARGIN_Y)
       }
-      Self::Open => (OPEN_WIDTH, panel_height.max(0.0) + PANEL_BLEED),
+      Self::Open => (
+        panel_width.max(0.0) + PANEL_BLEED_X,
+        panel_height.max(0.0) + PANEL_BLEED,
+      ),
     }
   }
 }
@@ -379,7 +409,8 @@ fn lock_applied() -> std::sync::MutexGuard<'static, Option<AppliedGeometry>> {
   }
 }
 
-/// Physical-px rect centered on the monitor's top edge.
+/// Physical-px rect centered on the monitor's top edge at the default width.
+#[cfg(test)]
 pub fn window_rect(
   mode: UiMode,
   panel_height: f64,
@@ -390,7 +421,33 @@ pub fn window_rect(
   monitor_width: u32,
   scale_factor: f64,
 ) -> WindowRect {
-  let (logical_width, logical_height) = mode.logical_size(panel_height, bar_width, bar_height);
+  window_rect_with_width(
+    mode,
+    PANEL_WIDTH_LOGICAL,
+    panel_height,
+    bar_width,
+    bar_height,
+    monitor_x,
+    monitor_y,
+    monitor_width,
+    scale_factor,
+  )
+}
+
+/// Physical-px rect centered on the monitor's top edge for an explicit open panel width.
+pub fn window_rect_with_width(
+  mode: UiMode,
+  panel_width: f64,
+  panel_height: f64,
+  bar_width: f64,
+  bar_height: f64,
+  monitor_x: i32,
+  monitor_y: i32,
+  monitor_width: u32,
+  scale_factor: f64,
+) -> WindowRect {
+  let (logical_width, logical_height) =
+    mode.logical_size(panel_width, panel_height, bar_width, bar_height);
   let width = (logical_width * scale_factor).round() as u32;
   let height = (logical_height * scale_factor).round() as u32;
   let x = monitor_x + (monitor_width as i32 - width as i32) / 2;
@@ -410,6 +467,34 @@ pub struct ApplyOutcome {
   pub width: u32,
   pub height: u32,
   pub ignore_cursor: bool,
+}
+
+/// Native calls a plan still needs. A morph's settling plan usually only
+/// changes `phase`, so re-applying the same size used to resize (and re-center)
+/// WebView2 a second time after the animation, which reads as a late stutter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct NativeCalls {
+  size: bool,
+  position: bool,
+  input: bool,
+  visibility: bool,
+}
+
+fn native_calls(previous: Option<AppliedGeometry>, next: AppliedGeometry) -> NativeCalls {
+  match previous {
+    None => NativeCalls {
+      size: true,
+      position: true,
+      input: true,
+      visibility: true,
+    },
+    Some(prev) => NativeCalls {
+      size: prev.rect.width != next.rect.width || prev.rect.height != next.rect.height,
+      position: prev.rect.x != next.rect.x || prev.rect.y != next.rect.y,
+      input: prev.ignore_cursor != next.ignore_cursor,
+      visibility: prev.visible != next.visible,
+    },
+  }
 }
 
 /// Whether the native window must ignore pointer input for a given plan.
@@ -440,6 +525,7 @@ pub fn apply(
   state: &AppState,
   mode: UiMode,
   phase: UiPhase,
+  panel_width: Option<f64>,
   panel_height: f64,
   bar_width: f64,
   bar_height: f64,
@@ -449,6 +535,10 @@ pub fn apply(
   // (double-Alt, Esc, outside click) act on the intended state immediately.
   open: bool,
 ) -> Result<ApplyOutcome, String> {
+  let effective_width = match panel_width {
+    Some(w) if w > 0.0 => w,
+    _ => PANEL_WIDTH_LOGICAL,
+  };
   let app = window.app_handle();
   let cursor = app.cursor_position().map_err(|err| err.to_string())?;
   let monitor = app
@@ -458,8 +548,9 @@ pub fn apply(
     .or_else(|| app.primary_monitor().ok().flatten())
     .ok_or_else(|| "no monitor available".to_string())?;
 
-  let rect = window_rect(
+  let rect = window_rect_with_width(
     mode,
+    effective_width,
     panel_height,
     bar_width,
     bar_height,
@@ -468,7 +559,8 @@ pub fn apply(
     monitor.size().width,
     monitor.scale_factor(),
   );
-  let panel = panel_screen_rect(
+  let panel = panel_screen_rect_with_width(
+    effective_width,
     panel_height,
     monitor.position().x,
     monitor.position().y,
@@ -496,15 +588,11 @@ pub fn apply(
     pinned: pinned_state,
   };
   state.set_mode_phase(mode, phase);
-  let unchanged = {
-    let mut applied = lock_applied();
-    if *applied == Some(desired) {
-      true
-    } else {
-      *applied = Some(desired);
-      false
-    }
-  };
+  let previous = *lock_applied();
+  let unchanged = previous == Some(desired);
+  if !unchanged {
+    *lock_applied() = Some(desired);
+  }
   let outcome = ApplyOutcome {
     deduped: unchanged,
     visible,
@@ -516,19 +604,28 @@ pub fn apply(
     return Ok(outcome);
   }
 
-  window
-    .set_size(PhysicalSize::new(rect.width, rect.height))
-    .map_err(|err| err.to_string())?;
-  window
-    .set_position(PhysicalPosition::new(rect.x, rect.y))
-    .map_err(|err| err.to_string())?;
-  window
-    .set_ignore_cursor_events(ignore_cursor)
-    .map_err(|err| err.to_string())?;
-  if visible {
-    window.show().map_err(|err| err.to_string())?;
-  } else {
-    window.hide().map_err(|err| err.to_string())?;
+  let calls = native_calls(previous, desired);
+  if calls.size {
+    window
+      .set_size(PhysicalSize::new(rect.width, rect.height))
+      .map_err(|err| err.to_string())?;
+  }
+  if calls.position {
+    window
+      .set_position(PhysicalPosition::new(rect.x, rect.y))
+      .map_err(|err| err.to_string())?;
+  }
+  if calls.input {
+    window
+      .set_ignore_cursor_events(ignore_cursor)
+      .map_err(|err| err.to_string())?;
+  }
+  if calls.visibility {
+    if visible {
+      window.show().map_err(|err| err.to_string())?;
+    } else {
+      window.hide().map_err(|err| err.to_string())?;
+    }
   }
 
   PANEL_CLOSED.store(!open, Ordering::Relaxed);
@@ -640,6 +737,7 @@ fn start_open_watchdog(app: &tauri::AppHandle, payload: serde_json::Value) {
           state.inner(),
           UiMode::Open,
           UiPhase::Stable,
+          None,
           height,
           0.0,
           0.0,
@@ -680,6 +778,7 @@ pub fn ui_ready(
     state.inner(),
     UiMode::Idle,
     UiPhase::Stable,
+    None,
     panel_height,
     0.0,
     0.0,
@@ -733,6 +832,7 @@ pub fn set_ui_mode(
   window: WebviewWindow,
   state: tauri::State<'_, AppState>,
   mode: String,
+  panel_width: Option<f64>,
   panel_height: f64,
   bar_width: f64,
   bar_height: f64,
@@ -747,9 +847,10 @@ pub fn set_ui_mode(
   let open = logical_open.unwrap_or(parsed_mode == UiMode::Open);
   if debug {
     log::info!(
-      "[window] set_ui_mode received mode={:?} phase={:?} logical_open={open} panel_height={panel_height} bar={bar_width}x{bar_height} pinned={pinned} window_visible={}",
+      "[window] set_ui_mode received mode={:?} phase={:?} logical_open={open} panel={:?}x{panel_height} bar={bar_width}x{bar_height} pinned={pinned} window_visible={}",
       parsed_mode,
       parsed_phase,
+      panel_width,
       window.is_visible().unwrap_or(false)
     );
   }
@@ -759,6 +860,7 @@ pub fn set_ui_mode(
     state.inner(),
     parsed_mode,
     parsed_phase,
+    panel_width,
     panel_height,
     bar_width,
     bar_height,
@@ -792,6 +894,17 @@ mod tests {
     assert_eq!(rect.height, 212);
     assert_eq!(rect.x, 680);
     assert_eq!(rect.y, 0);
+  }
+
+  #[test]
+  fn home_width_is_used_for_the_window_and_the_panel() {
+    let window = window_rect_with_width(UiMode::Open, 540.0, 180.0, 0.0, 0.0, 0, 0, 1920, 1.0);
+    assert_eq!((window.width, window.height), (620, 220));
+    assert_eq!(window.x, (1920 - 620) / 2);
+
+    let panel = panel_screen_rect_with_width(540.0, 180.0, 0, 0, 1920, 1.0);
+    assert_eq!((panel.width, panel.height), (540, 180));
+    assert_eq!(panel.x, (1920 - 540) / 2);
   }
 
   #[test]
@@ -871,6 +984,91 @@ mod tests {
     assert_eq!(
       window_input_flags(UiMode::Open, UiPhase::Collapsing, false),
       (true, true)
+    );
+  }
+
+  #[test]
+  fn settling_reapplies_no_native_calls_when_only_the_phase_changes() {
+    let rect = WindowRect {
+      x: 650,
+      y: 0,
+      width: 620,
+      height: 276,
+    };
+    let expanding = AppliedGeometry {
+      rect,
+      phase: UiPhase::Expanding,
+      ignore_cursor: false,
+      visible: true,
+      open: true,
+      pinned: true,
+    };
+    let stable = AppliedGeometry {
+      phase: UiPhase::Stable,
+      ..expanding
+    };
+    assert_eq!(native_calls(Some(expanding), stable), NativeCalls::default());
+  }
+
+  #[test]
+  fn native_calls_only_touch_what_changed() {
+    let base = AppliedGeometry {
+      rect: WindowRect {
+        x: 650,
+        y: 0,
+        width: 620,
+        height: 276,
+      },
+      phase: UiPhase::Stable,
+      ignore_cursor: false,
+      visible: true,
+      open: true,
+      pinned: false,
+    };
+    // A narrower centred rect still needs both a size and a position call.
+    let narrower = AppliedGeometry {
+      rect: WindowRect {
+        x: 680,
+        y: 0,
+        width: 560,
+        height: 276,
+      },
+      ..base
+    };
+    assert_eq!(
+      native_calls(Some(base), narrower),
+      NativeCalls {
+        size: true,
+        position: true,
+        input: false,
+        visibility: false,
+      }
+    );
+
+    let hidden = AppliedGeometry {
+      ignore_cursor: true,
+      visible: false,
+      ..base
+    };
+    assert_eq!(
+      native_calls(Some(base), hidden),
+      NativeCalls {
+        size: false,
+        position: false,
+        input: true,
+        visibility: true,
+      }
+    );
+
+    // First apply has no previous geometry, so everything must run once.
+    assert_eq!(
+      native_calls(None, base),
+      NativeCalls {
+        size: true,
+        position: true,
+        input: true,
+        visibility: true,
+      }
     );
   }
 

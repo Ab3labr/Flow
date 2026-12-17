@@ -9,9 +9,9 @@ import {
   type WindowTransition,
 } from "./windowTransition";
 
-/** Spring 380/30/0.9 settles well inside this; Rust resizes only once after it. */
-export const TRANSITION_SETTLE_MS = 320;
-export const REDUCED_TRANSITION_SETTLE_MS = 160;
+/** Shell tween is 220ms (reduced 150ms); settle after it so Rust never resizes mid-morph. */
+export const TRANSITION_SETTLE_MS = 220;
+export const REDUCED_TRANSITION_SETTLE_MS = 140;
 
 export function useWindowTransition(
   target: WindowTarget,
@@ -83,6 +83,7 @@ export function useWindowTransition(
     plan.mode,
     plan.open,
     plan.panelHeight,
+    plan.panelWidth,
     plan.pinned,
     plan.phase,
   ]);
@@ -95,6 +96,7 @@ export function useWindowTransition(
     plan.mode,
     plan.open,
     plan.panelHeight,
+    plan.panelWidth,
     plan.pinned,
     plan.phase,
   ]);

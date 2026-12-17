@@ -15,8 +15,8 @@ the Tauri shell works.
 State: `expanded`, `pinned`, `tab`, timers (`hoverTimer`, `leaveTimer`,
 `dissolveTimer`), plus the shared live-activity store with per-transient TTL
 timers. Timer state comes from `useTimer()` (see TimerView).
-
 ### Open triggers
+
 - **Hot zone:** `openFromEdge()` — pointer entering the top edge strip
   (`topEdge` setting, only when closed and no live bar) starts a
   **180 ms** timer, then `setExpanded(true)`.
@@ -28,8 +28,8 @@ timers. Timer state comes from `useTimer()` (see TimerView).
   from modifiers + key name (`Ctrl/Alt/Shift/Meta`, `Space`, single chars
   uppercased, `Control`→`Ctrl`). Opens **pinned**; closes if expanded.
 - **Compact bar click:** expands the panel pinned on the activity's `expandTab`.
-
 ### Close paths
+
 - **Hover close:** pointer leave of strip/panel, not pinned → **400 ms**
   then collapse.
 - **Pin:** click on panel background (not button/input/textarea) sets
@@ -37,8 +37,8 @@ timers. Timer state comes from `useTimer()` (see TimerView).
 - **Esc:** collapse + unpin.
 - **Outside pointerdown:** `close()` (also clears pin). In Tauri the
   webview won't see outside clicks — Rust must emit close on blur.
-
 ### Global hotkeys (real app)
+
 - Defaults: `Alt+N` opens Notes, `Alt+C` next track, `Alt+Z` previous track.
   All three are rebindable in Settings, with a master `Global shortcuts`
   toggle; changes register live. A binding needs at least one modifier and
@@ -59,7 +59,24 @@ timers. Timer state comes from `useTimer()` (see TimerView).
 - If Windows cannot register a combination, the app stays open and the row
   shows `In use by another app` in red in Settings.
 
+### Browser media in compact bar
+
+- `compactBrowserMedia` ("Show browser media in compact bar") defaults off and
+  applies live; `compactMusic` and `compactBar` still gate the bar. When on,
+  browser-owned SMTC sessions (for example YouTube in Chrome or Edge) can show
+  with any title, artist/source and artwork Windows exposes; native music apps
+  keep priority, and commands target only the currently displayed session.
+- **SMTC limitations:** Float sees only what the browser registers with Windows;
+  it cannot inject into pages, read the DOM, scrape, capture or record, or add
+  missing data. Support varies by browser/site/session: media sessions may not
+  appear, titles/artist/source may be blank or wrong, artwork may be absent,
+  playback/position/duration may be missing or inaccurate, and transport
+  commands (play/pause, previous/next, seek, etc.) work only when that session
+  supports them and the browser/site honors them. Native music apps' own
+  reporting and controls are unaffected.
+
 ### Mic/camera usage indicator (real app)
+
 - Reads only Windows' own HKCU CapabilityAccessManager usage timestamps
   (`LastUsedTimeStart` / `LastUsedTimeStop`) once a second. No audio or video
   device is ever opened and no data leaves the PC.
@@ -75,10 +92,9 @@ timers. Timer state comes from `useTimer()` (see TimerView).
 - Nothing is shown while the full panel is open. `compactPrivacy` defaults on,
   follows the `compactBar` master toggle, and has a `"Mic & camera"` row in the
   COMPACT BAR settings section; changes apply live.
-
 ## Notes (Phase 5B)
-
 ### Card
+
 - Card `rounded-[14px] bg-[#121212]`, `min-h-[120px] max-h-[288px]`, spring
   height (380/30/0.9); content = the textarea's **natural** scrollHeight + 68
   clamped 120–288. The outer panel adds 52 px and therefore stays within
@@ -101,8 +117,8 @@ timers. Timer state comes from `useTimer()` (see TimerView).
 - A paste goes through the same autosave path as typing. A ~500 KB paste is
   accepted without a layout loop; over **2 MB** the paste is rejected with
   "Too large" and is not saved.
-
 ### File store
+
 - Notes are markdown files named `YYYY-MM-DD HH-mm-ss {slug}.md` under the
   configured notes folder (default `Documents\Float Notes`). A titled note is
   `# {title}\n\n{body}`; a note with an empty title uses a `#` marker followed
@@ -115,8 +131,8 @@ timers. Timer state comes from `useTimer()` (see TimerView).
   `notes_get` refuses files over 2 MB; `notes_delete` moves files to the
   Recycle Bin. Rust emits `notes-changed` after its own writes and deletes so
   an open recent list refreshes.
-
 ### Session and reopen rule (2026-11-24)
+
 - The current note (id, title, body, dirty flag, caret, scroll, save queue)
   lives in a session store in `Notch`, not in `NotesView`. Closing the panel
   or changing tabs unmounts only the editor; typed or pasted text never
@@ -136,29 +152,29 @@ timers. Timer state comes from `useTimer()` (see TimerView).
   never create a note. Only the idle-home "New note" chip and the footer "+"
   button create a note. A fresh blank note stays a draft with no file until it
   has content.
-
 ### Recent list popover (hover-over-grid)
+
 - Top 5 from `list(5)`, with the title ("Untitled note" if empty) and time ago.
 - Clicking opens that note (flush the current one first).
 - Hover shows a trash icon that calls `remove()` (Recycle Bin).
 - If the open note is deleted, its text stays as a new draft so nothing typed
   is lost.
 - Footer link "Open notes folder" calls `notes_open_folder`.
-
 ### New note
+
 - "New note" creates an in-memory draft with no file. The first save with
   non-empty content creates the file (Rust returns the id); use that id for
   later saves.
 - The idle-home "New note" chip and the Notes footer "+" both call the same
   session `startNewNote` path and focus the title. Alt+N never creates one.
-
 ### Folder path
+
 - The Settings "Notes folder" row shows the real full path from
   `notes_folder_path` (middle ellipsis if long, full path in the tooltip).
 - "Open folder" calls `notes_open_folder` (create the folder if missing, then
   Explorer). The recent popover has the same action.
-
 ### Footer indicator
+
 - "Saved" is a small button after a successful save. Its tooltip is the file
   name; clicking calls `notes_reveal(id)` to open Explorer with that file
   selected. Drafts with no file are disabled.
@@ -166,8 +182,8 @@ timers. Timer state comes from `useTimer()` (see TimerView).
 - "Couldn't save" in red (#ff453a) if it fails (log the error; keeps the text
   in the editor and retries on the next change).
 - "Too large" in red when the note would exceed 2 MB; it is not saved.
-
 ### Autosave
+
 - **600 ms** after last keystroke.
 - A pending save must be flushed **IMMEDIATELY** (not debounced) when:
   - the user switches tab
@@ -181,13 +197,12 @@ timers. Timer state comes from `useTimer()` (see TimerView).
 - A paste uses the same autosave path. ~500 KB is accepted; over 2 MB is
   rejected with "Too large" and not saved.
 
-## Panel open/close (Notch.tsx)
-
 State: `expanded`, `pinned`, `tab`, timers (`hoverTimer`, `leaveTimer`,
 `dissolveTimer`), plus the shared live-activity store with per-transient TTL
 timers. Timer state comes from `useTimer()` (see TimerView).
-
+## Panel open/close (Notch.tsx)
 ### Open triggers
+
 - **Hot zone:** `openFromEdge()` — pointer entering the top edge strip
   (`topEdge` setting, only when closed and no live bar) starts a
   **180 ms** timer, then `setExpanded(true)`.
@@ -199,8 +214,8 @@ timers. Timer state comes from `useTimer()` (see TimerView).
   from modifiers + key name (`Ctrl/Alt/Shift/Meta`, `Space`, single chars
   uppercased, `Control`→`Ctrl`). Opens **pinned**; closes if expanded.
 - **Compact bar click:** expands the panel pinned on the activity's `expandTab`.
-
 ### Close paths
+
 - **Hover close:** pointer leave of strip/panel, not pinned → **400 ms**
   then collapse.
 - **Pin:** click on panel background (not button/input/textarea) sets
@@ -209,11 +224,10 @@ timers. Timer state comes from `useTimer()` (see TimerView).
 - **Outside pointerdown:** `close()` (also clears pin). In Tauri the
   webview won't see outside clicks — Rust must emit close on blur.
 
-## Other tabs (Timer, Calendar, Capture, Settings)
-
 Content per tab as designed, unchanged.
-
+## Other tabs (Timer, Calendar, Capture, Settings)
 ### TimerView
+
 Single focus, centred, no card background. Panel height stays **190** in every
 timer state. Smallest text is 11px.
 
@@ -248,8 +262,8 @@ timer state. Smallest text is 11px.
   `compactTimer` is on. The compact bar keeps the timer ring + `M:SS`
   (`H:MM:SS` past an hour) from the Rust snapshot; completion raises the
   transient `timer-done` activity (5 s).
-
 ## CalendarView
+
 - `h-[178px]`.
 - No accounts: centered `rounded-[14px] bg-[#121212]` card — "Connect your
   calendar" + sub + white "Connect calendar" pill.
@@ -268,7 +282,44 @@ timer state. Smallest text is 11px.
   → connected (check + "{n} accounts available" + Done). Mock fakes 850 ms.
 - Providers: google "G", outlook "M", icloud "A", ics "I".
 
+## Home mini-box (Calendar / Events / Weather / Battery)
+
+- 194 px wide, 138 px card body (inside a 540x232 Home panel), one compact
+  four-tab segmented row in that order with `role="tab"`/`role="tabpanel"`,
+  Left/Right/Home/End, roving `tabIndex` and no bottom dots. The active tab
+  shows icon + full label (never truncated); inactive tabs are 30 px
+  icon-only buttons with `title` and `aria-label`. All four are always
+  clickable, so there is no separate navigation row.
+- Calendar card: one uppercase coral (`#ff453a`) month heading, one
+  Sunday-first weekday row (`S M T W T F S`) and a fixed six-row date grid.
+  `buildMonthGrid` supplies the real month; `padMonthGrid` reserves 42 cells
+  so five-week months keep the same row rhythm and the card never resizes.
+  Today is a coral circle; no icon, second header, month controls, separators
+  or extra borders.
+- Events card: red heading naming the next event's day (`TODAY`, `TOMORROW`,
+  or `WED, 11 DEC`), `n upcoming` (everything not yet ended, not just today),
+  next event title/time, a second event as a muted line (time when it is the
+  same day, its date otherwise), and Join only for valid HTTPS meeting links.
+  The `+` opens the shared `CalendarEventEditor` (title, all-day, start/end,
+  description, location); Save/Delete await the backend and only then close.
+  Rejected writes keep the editor open with "Couldn't save event. Try again."
+  or "Couldn't delete event. Try again.". Imported `.ics` events are read-only.
+  Opened from Home, a confirmed save returns to Home and shows "Event saved",
+  "Event updated" or "Event deleted" in the card; closing mid-write returns
+  nothing. The Calendar tab itself still lists today only.
+- Weather card: blue city heading, large temperature (`--°` when unknown),
+  condition copy from the WMO code, a 48 px halftone dot glyph drawn from an
+  explicit per-condition bitmap (clear day/night, partly cloudy, cloudy, fog,
+  drizzle, rain, snow, thunderstorm; unknown/missing codes fall back to the
+  cloud), four hourly cells split by hairlines, a manual refresh control and
+  the visible "Weather data by Open-Meteo" attribution link. Off/unconfigured
+  shows "Weather is off" / "No city chosen" with "Set up Weather in Settings";
+  failures show "Weather unavailable" with Retry.
+- Battery card unchanged; Calendar stays the startup default for existing
+  installs and the session selection survives tab changes and collapsing.
+
 ## CaptureView
+
 - `h-[133px]` gap-2.5, two `h-[100px] flex-1 rounded-[14px]
   border-[#1f1f1f] bg-[#121212]` buttons.
 - **Snip:** Scissors + "Snip" — **inert today**; real: `ms-screenclip:`.
@@ -277,8 +328,8 @@ timer state. Smallest text is 11px.
   .35→.85→.35, .8→1.25→.8, 1.7 s) + filled Square + `MM:SS` tabular.
   Mock: 1 s interval counter in Notch state; Record dissolves into the
   compact bar after 450 ms when `compactRecording` is on.
-
 ## SettingsView
+
 - Scroll `h-[288px]` (`notch-scroll`).
 - "NOTCH SETTINGS" label; toggle card `rounded-[14px] border-[#1f1f1f]
   bg-[#121212]`, rows `h-8 px-2.5 border-b white/6`:
@@ -300,10 +351,20 @@ timer state. Smallest text is 11px.
   the master's children dim when it is off. All changes apply live.
 - "COMPACT BAR" section: master `compactBar` ("Show compact bar") plus
   indented children `compactMusic`, `compactTimer`, `compactRecording`,
-  `compactCharging`, `compactPrivacy` (Music/Timer/Recording/Charging/
-  Mic & camera). Children dim when the master is off; all toggles apply live.
-
+  `compactCharging`, `compactPrivacy`, `compactBrowserMedia` (Music/Timer/
+  Recording/Charging/Mic & camera/Show browser media in compact bar). Children
+  dim when the master is off; all toggles apply live. The browser-media note
+  reads "Browser media shows only when the browser exposes a media session to
+  Windows (for example YouTube in Chrome or Edge). Native music apps keep
+  priority."
+- "WEATHER" section: "Show weather" toggle (off by default), saved city row
+  with Clear, explicit city search (input + Search, disabled while off), up to
+  five geocoding results, a red status line for empty/failed searches, the
+  disclosure that search/forecast sends the typed city or saved coordinates to
+  Open-Meteo, and the "Weather data by Open-Meteo" attribution link. Selecting
+  a result saves name, coordinates and timezone; location is never inferred.
 ## Performance Bar (Phase B + Phase C + Phase D FPS, real app)
+
 - Settings section "Performance bar": master "Show over games & creative apps"
   plus independent "Games" and "Creative apps" children and a Position select
   (Top left / Top right / Bottom left / Bottom right). Off by default; every
@@ -353,33 +414,81 @@ timer state. Smallest text is 11px.
   Show/hide animates 160 ms (opacity plus 4 px slide, reduced-motion safe);
   positioning re-anchors live and hides/shows do not flicker across short
   Alt-Tab switches.
-
 ## Meeting links
+
 `getMeetingProvider` scans `location + description` for
 `meet.google.com`→Google Meet, `zoom.us`→Zoom,
-`teams.microsoft.com`→Teams (mark letters G/Z/T). **Webex missing — spec
-requires it.** JoinButton: `#30d158` pill `h-6 px-2 text-[11px]
-font-semibold text-black`, optional halo when live (opacity .12→.3→.12,
-scale 1→1.08, 3.8 s). Join is inert — real: open URL. `live` = mock flag;
-real: `startsAt <= now < endsAt`.
+`teams.microsoft.com`→Teams (mark letters G/Z/T); matching HTTPS `webex.com`
+and subdomains are also recognised. JoinButton: `#30d158` pill `h-6 px-2
+text-[11px] font-semibold text-black`, optional halo when live (opacity
+.12→.3→.12, scale 1→1.08, 3.8 s), unless reduced motion removes infinite
+keyframes, rests `scale` at 1, uses static `opacity=.12`, and shortens the
+transition. Join retains its press effects only when reduced motion is not
+requested. Join opens only valid HTTPS meeting URLs through `calendarReadService.join`;
+`live` = event currently in progress (`startsAt <= now < endsAt`).
 
 ## Animation constants (do not regress)
+
 - Surface changes: spring 380/30/0.9 for width/height/radius in both
   directions; opacity fades in .22. Rust holds the source window on collapse
   and grows before expansion, then applies one final stable size.
 - Content enter delay .13 dur .24 ease [.22,1,.36,1]; exit .12.
 - Tab switch .22 same ease. Tab pill spring 420/32. Press .92 spring
   600/30. Toggle knob 500/32.
-- `prefers-reduced-motion` → 150 ms everywhere.
+
+### Reduced motion — precise scope
+
+Normal-motion timing and keyframes above remain unchanged. With
+`prefers-reduced-motion: reduce`:
+
+- **PressButton:** `whileTap` press scaling (`.92`) is removed; spring
+  600/30 is replaced by a 120 ms transition. No press keyframes are added.
+- **MusicCard:** layout animation is disabled; artwork `scale` and transport
+  `scale`/`rotate` are removed; copy/artwork `y` movement is removed. Copy,
+  artwork, transport play/pause and glow **opacity/fades are not removed**, but
+  their `.26`/`.22`/`.5` durations are shortened to **120 ms**. Other
+  MusicCard transitions are 120 ms; play/pause `scale`/`rotate` rests at 1/0.
+  Shared `PressButton` press scaling is disabled.
+- **Transport controls:** previous/next + play/pause `PressButton` press
+  scaling is disabled; play/pause opacity crossfade remains but is shortened;
+  no transport keyframes are added. Normal play/pause `scale`/`rotate` keyframes
+  are replaced with resting values.
+- **Artwork and copy:** `AnimatePresence` still transitions `opacity`; only
+  positional `scale`/`y`, `initial` setup and `exit` movement are reduced.
+  `initial={false}` for reduced-motion artwork/copy; reduced exit keeps
+  artwork `scale` at 1 and copy has no `y`. Artwork + copy duration `.26` →
+  120 ms; glow `.5` → 120 ms; artwork `scale` + copy `y` are not animated.
+- **Equalizer:** infinite `[3, 10-index, 5, 11, 3]` keyframes are replaced
+  with static height `3`; `repeat` is removed; a short 120 ms transition
+  remains. Normal `duration`, `delay`, `ease`, keyframes and `repeat` are
+  unchanged.
+- **JoinButton:** `whileTap` `scale .9` + `filter brightness(.85)` press
+  scaling is removed. A `live` halo’s opacity/scale keyframes are replaced
+  with resting `opacity=.12`, `scale=1`; its 3.8 s infinite animation is
+  removed; transition is 120 ms. `live` halo opacity `.12→.3→.12` and scale
+  `1→1.08` keyframes apply only in normal motion.
+- **MiniBoxContainer:** normal in/out uses `opacity` + `y`, `.16`, easing;
+  enter and exit overlap (no `mode="wait"`), so switching cards never pauses
+  on a blank panel. Reduced `initial={false}`, `exit={undefined}`, `.12`, and
+  no `y` is injected. Motion’s reduced-positional handling applies; no claim
+  is made that every opacity fade is removed.
+- **Active navigation pill** (`TopBar`): normal shared `layoutId="active-tab"`
+  uses spring 420/32 between navigation buttons; the pill itself has no app
+  opacity keyframes. The app relies on Motion’s `shouldReduceMotion` +
+  `positionalKeys` reduced-positional handling; it does not explicitly replace
+  this spring with 120 ms. `PressButton` press scaling is separately disabled.
+- **Shared CSS:** `@media (prefers-reduced-motion: reduce)` sets shared CSS
+  `animation-duration` + `transition-duration` to **150 ms**, makes CSS
+  animations run once, disables smooth scroll, and relies on component
+  conditions for Motion. **It does not mean every animation becomes 150 ms or
+  120 ms**; explicit component values above win for Motion components.
 
 ## Prototype-only / known gaps
-See docs/GAP_ANALYSIS.md for the full fake→real mapping. Highlights:
-lyrics/Output-device/Join/Snip/Open-folder inert; "Demo:" toggles;
-hardcoded "WED, 4 NOV"; events list doesn't refresh
-with time; stale `accountCount` in connect sheet; no error boundary;
-`Track.source` is a 3-name union; `CalendarEvent.detail` preformatted;
-services synchronous mock-only; fake desktop in App.tsx; Google Fonts +
-remote image need CSP thought; no tests; directory is not a git repo yet;
-`.mise.toml` pins node 22 + pnpm 10.34.3; `vite.config.ts` has Figma Make
-plugins (dev/build only); index.html has figma comments + empty title;
-package name `figma-make-app`.
+
+Browser `App.tsx` supplies a fake desktop, remote Unsplash background and
+prototype-only controls. Real Tauri mode renders only `Notch`. Current known
+limitations include mock-only Lyrics/output-device controls, inert Snip, no real
+Capture recording backend, and documented unimplemented/deferred repo features
+in `docs/PROGRESS.md`. See `docs/GAP_ANALYSIS.md` for historical prototype→real
+mapping; its old prototype-era entries are not evidence that current implemented
+Join, calendar-refresh, error-boundary or persistence features are missing.

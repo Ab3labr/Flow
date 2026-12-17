@@ -79,15 +79,17 @@ function event(id: string, startsAt: number): CalendarEventView {
 }
 
 test("useCalendarEvents subscribes before reading, filters today, and delegates refresh", async () => {
-  const noon = new Date();
-  noon.setHours(12, 0, 0, 0);
-  const today = event("today", noon.getTime());
-  const yesterdayDate = new Date(noon);
+  const todayStart = Date.now() + 60_000;
+  const today = event("today", todayStart);
+  const yesterdayDate = new Date(todayStart);
   yesterdayDate.setDate(yesterdayDate.getDate() - 1);
   const yesterday = event("yesterday", yesterdayDate.getTime());
+  const nextWeek = new Date(todayStart);
+  nextWeek.setDate(nextWeek.getDate() + 7);
+  const future = event("future", nextWeek.getTime());
   const snapshot: CalendarSnapshot = {
     accounts: [],
-    events: [yesterday, today],
+    events: [yesterday, today, future],
     nextEvent: today,
     storageErrors: [],
   };
@@ -142,6 +144,7 @@ test("useCalendarEvents subscribes before reading, filters today, and delegates 
   assert.ok(holder.value);
   assert.equal(holder.value!.snapshot, snapshot);
   assert.deepEqual(holder.value!.events.map((item) => item.id), ["today"]);
+  assert.deepEqual(holder.value!.upcoming.map((item) => item.id), ["today", "future"]);
   assert.equal(holder.value!.nextEvent?.id, "today");
 
   await React.act(async () => {
@@ -150,12 +153,70 @@ test("useCalendarEvents subscribes before reading, filters today, and delegates 
   assert.equal(calls.includes("refresh"), true);
 
   await React.act(async () => {
-    emit?.({ ...snapshot, nextEvent: null });
+    emit?.({ ...snapshot, events: [] });
   });
   assert.equal(holder.value!.nextEvent, null);
 
   await React.act(async () => root.unmount());
   assert.equal(unsubscribed, true);
+  container.remove();
+});
+
+test("nextEvent is the first event in upcoming, not snapshot.nextEvent", async () => {
+  const future = event("future", Date.now() + 7 * 86_400_000);
+  const later = event("later", Date.now() + 8 * 86_400_000);
+  const snapshot: CalendarSnapshot = {
+    accounts: [],
+    events: [later, future],
+    nextEvent: null,
+    storageErrors: [],
+  };
+  const service = {
+    getState: async () => snapshot,
+    subscribe: () => () => {},
+  } as unknown as CalendarService;
+  const holder: { value: ReturnType<HookModule["useCalendarEvents"]> | null } = { value: null };
+  function Harness() {
+    holder.value = useCalendarEvents(service);
+    return null;
+  }
+  const container = dom.window.document.createElement("div");
+  dom.window.document.body.appendChild(container);
+  const root = client.createRoot(container);
+  await React.act(async () => root.render(React.createElement(Harness)));
+  assert.equal(holder.value!.nextEvent?.id, "future");
+  assert.equal(holder.value!.nextEvent, holder.value!.upcoming[0]);
+  await React.act(async () => root.unmount());
+  container.remove();
+});
+
+test("useCalendarEvents reports an unavailable calendar instead of loading forever", async () => {
+  const service = {
+    getState: async () => {
+      throw new Error("failed at /Users/private/calendar.json");
+    },
+    subscribe: () => () => {},
+  } as unknown as CalendarService;
+
+  const holder: { value: ReturnType<HookModule["useCalendarEvents"]> | null } = {
+    value: null,
+  };
+  function Harness() {
+    holder.value = useCalendarEvents(service);
+    return React.createElement("div", null, holder.value.error ?? "");
+  }
+
+  const container = dom.window.document.createElement("div");
+  dom.window.document.body.appendChild(container);
+  const root = client.createRoot(container);
+  await React.act(async () => root.render(React.createElement(Harness)));
+
+  assert.ok(holder.value);
+  assert.equal(holder.value!.snapshot, null);
+  assert.equal(holder.value!.error, "Calendar unavailable");
+  assert.equal(holder.value!.error?.includes("/Users/private"), false);
+
+  await React.act(async () => root.unmount());
   container.remove();
 });
 

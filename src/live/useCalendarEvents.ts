@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { eventsForToday } from "../services/calendarFormat.ts";
+import { eventsForToday, upcomingEvents } from "../services/calendarFormat.ts";
 import { calendarReadService } from "../services/index.ts";
 import type {
   CalendarEventView,
@@ -14,20 +14,45 @@ import type {
  */
 export function useCalendarEvents(service: CalendarService = calendarReadService): {
   snapshot: CalendarSnapshot | null;
+  /** Today's events, which is what the Calendar tab shows. */
   events: CalendarEventView[];
+  /** Everything from now onward, which is what Home's Events card shows. */
+  upcoming: CalendarEventView[];
   nextEvent: CalendarEventView | null;
+  error: string | null;
   refresh: () => Promise<void>;
 } {
   const [snapshot, setSnapshot] = useState<CalendarSnapshot | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   useEffect(() => {
     let active = true;
     const unsubscribe = service.subscribe((next) => {
-      if (active) setSnapshot(next);
+      if (active) {
+        setSnapshot(next);
+        setError(null);
+        setNowMs(Date.now());
+      }
     });
-    void service.getState().then((initial) => {
-      if (active) setSnapshot(initial);
-    });
+    void service
+      .getState()
+      .then((initial) => {
+        if (active) {
+          setSnapshot(initial);
+          setError(null);
+          setNowMs(Date.now());
+        }
+      })
+      .catch(() => {
+        // Fixed copy only: a rejected command may carry local paths.
+        if (active) setError("Calendar unavailable");
+      });
     return () => {
       active = false;
       unsubscribe();
@@ -39,14 +64,21 @@ export function useCalendarEvents(service: CalendarService = calendarReadService
   }, [service]);
 
   const events = useMemo(
-    () => (snapshot ? eventsForToday(snapshot.events) : []),
-    [snapshot],
+    () => (snapshot ? eventsForToday(snapshot.events, nowMs) : []),
+    [snapshot, nowMs],
+  );
+
+  const upcoming = useMemo(
+    () => (snapshot ? upcomingEvents(snapshot.events, nowMs) : []),
+    [snapshot, nowMs],
   );
 
   return {
     snapshot,
     events,
-    nextEvent: snapshot?.nextEvent ?? null,
+    upcoming,
+    nextEvent: upcoming[0] ?? null,
+    error,
     refresh,
   };
 }

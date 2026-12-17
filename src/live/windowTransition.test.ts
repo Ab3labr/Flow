@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  morphEnvelope,
   planKey,
   planWindow,
   retargetTransition,
@@ -140,4 +141,52 @@ test("retargeting flips the source when a morph reverses", () => {
     from: idle,
     to: open,
   });
+});
+
+test("open-to-open morphs keep the larger width and height until settling", () => {
+  const home = target("open", { panelWidth: 500, panelHeight: 208 });
+  const timer = target("open", { panelWidth: 480, panelHeight: 190 });
+
+  assert.deepEqual(morphEnvelope(home, timer), {
+    panelWidth: 500,
+    panelHeight: 208,
+    barWidth: 180,
+    barHeight: 30,
+  });
+
+  // Home -> Timer shrinks, but the native window keeps the envelope.
+  const collapsing = planWindow({ from: home, to: timer }, timer, true);
+  assert.equal(collapsing.phase, "collapsing");
+  assert.equal(collapsing.mode, "open");
+  assert.equal(collapsing.panelWidth, 500);
+  assert.equal(collapsing.panelHeight, 208);
+
+  // Timer -> Home grows inside the same envelope.
+  const expanding = planWindow({ from: timer, to: home }, home, true);
+  assert.equal(expanding.phase, "expanding");
+  assert.equal(expanding.panelWidth, 500);
+  assert.equal(expanding.panelHeight, 208);
+
+  // Settling applies the exact target once the React shell has arrived.
+  const settled = planWindow(null, home, true);
+  assert.equal(settled.panelWidth, 500);
+  assert.equal(settled.panelHeight, 208);
+});
+
+test("an open morph whose envelope equals the target keeps one window rect", () => {
+  const timer = target("open", { panelWidth: 480, panelHeight: 190 });
+  const calendar = target("open", { panelWidth: 480, panelHeight: 230 });
+
+  const morph = planWindow({ from: timer, to: calendar }, calendar, true);
+  assert.equal(morph.panelWidth, 480);
+  assert.equal(morph.panelHeight, 230);
+
+  const settled = planWindow(null, calendar, true);
+  assert.equal(planKey({ ...morph, phase: "stable", pinned: true }), planKey(settled));
+});
+
+test("same target is never retargeted twice", () => {
+  const open = target("open", { panelWidth: 480, panelHeight: 190 });
+  const transition = { from: target("idle"), to: open };
+  assert.equal(retargetTransition(transition, open), transition);
 });

@@ -1,23 +1,30 @@
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { Square } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
 import {
   DEFAULT_NOTCH_SETTINGS,
   calendarReadService,
   mediaService,
+  noteService,
   powerService,
   privacyService,
   settingsService,
+  weatherService,
   type CalendarEventView,
   type CalendarProvider,
+  type HomeMiniBoxId,
   type LocalEventDraft,
   type NotchSettings,
+  type PowerState,
   type Track,
+  type WeatherSnapshot,
 } from "../services";
 import { buildCalendarActivity, buildReminderActivity } from "../live/calendarActivity";
 import { powerActivity, reducePowerEvent } from "../live/powerActivity";
 import { privacyActivity } from "../live/privacyActivity";
 import { debugLog } from "../services/debugLog";
+import { calendarSnapshotError } from "../services/calendarFormat";
 import { isMockMode, isTauriApp } from "../services/env";
 import {
   focusNotchWindow,
@@ -43,20 +50,29 @@ import { useLiveActivities } from "../live/useLiveActivities";
 import { useTimer } from "../live/useTimer";
 import { useCalendarEvents, useCalendarReminder } from "../live/useCalendarEvents";
 import { useWindowTransition } from "../live/useWindowTransition";
-import type { Surface, WindowTarget } from "../live/windowTransition";
-import { CalendarView } from "./CalendarView";
+import { DEFAULT_PANEL_WIDTH, type Surface, type WindowTarget } from "../live/windowTransition";
+import { HOVER_LEAVE_GRACE_MS, pointerInside } from "../live/hoverIntent";
+import { CONTENT_EASE, contentTransition, surfaceTransition } from "../live/motion";
+import { CalendarView, type CalendarEditorState } from "./CalendarView";
 import { CaptureView } from "./CaptureView";
 import { ErrorBoundary } from "./ErrorBoundary";
-import { EventCard } from "./EventCard";
-import { MusicCard } from "./MusicCard";
+import { HomeView } from "./home/HomeView";
+import { HOME_PANEL_HEIGHT, HOME_PANEL_WIDTH } from "./home/homeLayout";
+import {
+  applyStartupMiniBox,
+  initialMiniBoxSelection,
+  selectMiniBox,
+} from "./home/miniBoxSelection";
+import { WEATHER_ERROR_COPY } from "./home/weatherState";
+import { compactMediaEligible } from "../live/compactMedia";
 import { NotesView } from "./NotesView";
 import { useNoteSession } from "./useNoteSession";
 import { SettingsView } from "./SettingsView";
 import { TimerView } from "./TimerView";
-import { PressButton, TabId, TopBar } from "./TopBar";
+import { TabId, TopBar } from "./TopBar";
 
 const baseHeights: Record<Exclude<TabId, "notes">, number> = {
-  home: 172,
+  home: HOME_PANEL_HEIGHT,
   timer: 190,
   calendar: 230,
   capture: 185,
@@ -65,9 +81,6 @@ const baseHeights: Record<Exclude<TabId, "notes">, number> = {
 
 const isTabId = (value: string): value is TabId =>
   (["home", "timer", "calendar", "notes", "capture", "settings"] as const).includes(value as TabId);
-
-const SURFACE_SPRING = { type: "spring", stiffness: 380, damping: 30, mass: 0.9 } as const;
-const CONTENT_EASE = [0.22, 1, 0.36, 1] as const;
 
 /** Real tracks may have an unknown duration (`durationMs: null`). */
 function trackSeconds(track: Track): number {
@@ -103,51 +116,6 @@ function powerDebugEnabled(): boolean {
   return flag === "1" || flag === true;
 }
 
-function IdleHome({
-  onTimer,
-  onNote,
-  onSnip,
-}: {
-  onTimer: () => void;
-  onNote: () => void;
-  onSnip: () => void;
-}) {
-  const [now, setNow] = useState(new Date());
-
-  useEffect(() => {
-    const id = window.setInterval(() => setNow(new Date()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
-
-  const actions = [
-    { label: "Start timer", action: onTimer },
-    { label: "New note", action: onNote },
-    { label: "Snip", action: onSnip },
-  ];
-
-  return (
-    <div className="flex h-[120px] flex-col items-center justify-center rounded-[14px] bg-[#121212]">
-      <p className="text-[30px] font-semibold leading-8 tracking-[-.04em] tabular-nums text-white">
-        {now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-      </p>
-      <p className="mt-1 text-[12px] text-white/45">
-        {now.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" })}
-      </p>
-      <div className="mt-2.5 flex gap-2">
-        {actions.map(({ label, action }) => (
-          <PressButton
-            key={label}
-            onClick={action}
-            className="flex h-6 items-center rounded-full bg-[#1c1c1c] px-2.5 text-[11px] text-white/65 hover:bg-white/15 hover:text-white"
-          >
-            {label}
-          </PressButton>
-        ))}
-      </div>
-    </div>
-  );
-}
-
 export function Notch() {
   const reducedMotion = useReducedMotion();
   const [expanded, setExpanded] = useState(false);
@@ -173,10 +141,30 @@ export function Notch() {
   const {
     snapshot: rawCalendarSnapshot,
     events: rawCalendarEvents,
+    upcoming: rawUpcomingEvents,
     nextEvent: rawNextEvent,
+    error: rawCalendarError,
     refresh: refreshCalendar,
   } = useCalendarEvents();
   const [settings, setSettings] = useState<NotchSettings>(DEFAULT_NOTCH_SETTINGS);
+  const [miniBoxSelection, setMiniBoxSelection] = useState(initialMiniBoxSelection);
+  const activeMiniBox = miniBoxSelection.active;
+  const [powerState, setPowerState] = useState<PowerState | null>(null);
+  const [weatherSnapshot, setWeatherSnapshot] = useState<WeatherSnapshot | null>(null);
+  const [weatherLoading, setWeatherLoading] = useState(false);
+  const [weatherError, setWeatherError] = useState<string | null>(null);
+  const weatherRequest = useRef(0);
+  const [calendarEditor, setCalendarEditor] = useState<CalendarEditorState>({
+    open: false,
+    event: null,
+  });
+  // True while the editor was opened from Home, so a confirmed save returns.
+  const editorFromHome = useRef(false);
+  const [eventNotice, setEventNotice] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
+  const eventNoticeTimer = useRef<number | undefined>(undefined);
   const reminder = useCalendarReminder(settings.compactBar);
   const [settingsReady, setSettingsReady] = useState(false);
   const hoverTimer = useRef<number | undefined>(undefined);
@@ -186,6 +174,8 @@ export function Notch() {
   const reminderEventRef = useRef<CalendarEventView | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const expandedRef = useRef(false);
+  const pinnedRef = useRef(false);
+  const pointerRef = useRef<{ x: number; y: number } | null>(null);
   const tabRef = useRef<TabId>("home");
   const notesFlushRef = useRef<() => Promise<void>>(() => Promise.resolve());
   const registerNotesFlush = useCallback((flush: () => Promise<void>) => {
@@ -210,8 +200,34 @@ export function Notch() {
     window.clearTimeout(leaveTimer.current);
     setPinned(true);
   }, []);
+  // The selection lives here, not in HomeView, so it survives tab changes and
+  // notch collapse. A click also wins over a still-pending settings load.
+  const handleSelectMiniBox = useCallback((id: HomeMiniBoxId) => {
+    setMiniBoxSelection((current) => selectMiniBox(current, id));
+  }, []);
   const settingsRef = useRef<NotchSettings>(DEFAULT_NOTCH_SETTINGS);
   const settingsSaveSequence = useRef(0);
+
+  /**
+   * Weather is fetched only after an opt-in and a selected city. The backend
+   * repeats both checks, so a stray call can never reach Open-Meteo.
+   */
+  const refreshWeather = useCallback(async (force: boolean) => {
+    const current = settingsRef.current;
+    if (!current.weatherEnabled || !current.weatherLocation) return;
+    const request = ++weatherRequest.current;
+    setWeatherLoading(true);
+    setWeatherError(null);
+    try {
+      const snapshot = await weatherService.get(force);
+      if (request === weatherRequest.current) setWeatherSnapshot(snapshot);
+    } catch {
+      // Safe copy only: provider and transport details never reach the card.
+      if (request === weatherRequest.current) setWeatherError(WEATHER_ERROR_COPY);
+    } finally {
+      if (request === weatherRequest.current) setWeatherLoading(false);
+    }
+  }, []);
   const track = isMockMode ? mockTracks[trackIndex] : realTrack;
   const { top: topActivity, register, update, remove, clear } = useLiveActivities();
   const [barWidth, setBarWidth] = useState(COMPACT_BAR_MIN_WIDTH);
@@ -224,10 +240,11 @@ export function Notch() {
   // Demo-only override; real mode never mutates the Rust snapshot.
   const calendarSnapshot = settings.noCalendars ? null : rawCalendarSnapshot;
   const events = settings.noCalendars ? [] : rawCalendarEvents;
+  const upcomingEvents = settings.noCalendars ? [] : rawUpcomingEvents;
   const nextEvent =
     settings.noCalendars || !settings.upcomingEvent || !rawNextEvent
       ? null
-      : events.some((event) => event.id === rawNextEvent.id)
+      : upcomingEvents.some((event) => event.id === rawNextEvent.id)
         ? rawNextEvent
         : null;
   const recordingDisplay = formatElapsed(recordingTime);
@@ -236,7 +253,7 @@ export function Notch() {
   const timerComplete = timer.state === "done";
   const timerDisplay = formatTimer(timer.remainingMs);
   const timerProgress = timer.totalMs > 0 ? timer.remainingMs / timer.totalMs : 0;
-  const upcomingEvent = settings.upcomingEvent ? events[0] : undefined;
+  const upcomingEvent = settings.upcomingEvent ? upcomingEvents[0] : undefined;
 
   const joinMeeting = useCallback((url: string | null) => {
     if (!url) return;
@@ -247,7 +264,7 @@ export function Notch() {
     [nextEvent, settings.compactBar],
   );
   const reminderEvent = reminder
-    ? (events.find((event) => event.id === reminder.eventId) ?? null)
+    ? ((calendarSnapshot?.events ?? []).find((event) => event.id === reminder.eventId) ?? null)
     : null;
   reminderEventRef.current = reminderEvent;
   const joinReminder = useCallback(() => {
@@ -262,7 +279,13 @@ export function Notch() {
   );
 
   const musicActivity = useMemo<LiveActivity | null>(() => {
-    if (!track || !track.isMusicApp || !settings.compactBar || !settings.compactMusic) return null;
+    if (!track) return null;
+    if (
+      !compactMediaEligible(track, settings.compactBrowserMedia) ||
+      !settings.compactBar ||
+      !settings.compactMusic
+    )
+      return null;
     return {
       id: "music",
       kind: "music",
@@ -281,7 +304,7 @@ export function Notch() {
       hover: "expand",
       expandTab: "home",
     };
-  }, [track, playing, settings.compactBar, settings.compactMusic]);
+  }, [track, playing, settings.compactBar, settings.compactMusic, settings.compactBrowserMedia]);
 
   const recordingActivity = useMemo<LiveActivity | null>(() => {
     if (!recording || !settings.compactBar || !settings.compactRecording) return null;
@@ -355,14 +378,27 @@ export function Notch() {
     topActivity &&
     !(settings.hideInFullscreen && fullscreenActive),
   );
+  const panelWidth = tab === "home" ? HOME_PANEL_WIDTH : DEFAULT_PANEL_WIDTH;
   const panelHeight = tab === "notes" ? notesHeight : baseHeights[tab];
   const surface: Surface = expanded ? "open" : compact ? "compact" : "idle";
+  const prevSurfaceRef = useRef(surface);
+  useEffect(() => {
+    const prev = prevSurfaceRef.current;
+    if (prev !== surface) {
+      const stack = new Error().stack?.split("\n").slice(0, 6).join(" | ") ?? "";
+      debugLog(`[ui] surface ${prev} -> ${surface} expanded=${expanded} pinned=${pinned} compact=${compact} tab=${tabRef.current}`);
+      if (surface === "idle" && prev !== "idle") {
+        debugLog(`[ui] collapse->idle stack=${stack}`);
+      }
+      prevSurfaceRef.current = surface;
+    }
+  }, [surface, expanded, pinned, compact]);
   const windowTarget = useMemo<WindowTarget>(
     () => ({
       surface,
-      geometry: { panelHeight, barWidth, barHeight: COMPACT_BAR_HEIGHT },
+      geometry: { panelWidth, panelHeight, barWidth, barHeight: COMPACT_BAR_HEIGHT },
     }),
-    [surface, panelHeight, barWidth],
+    [surface, panelWidth, panelHeight, barWidth],
   );
   const { transitioning, resend } = useWindowTransition(
     windowTarget,
@@ -373,6 +409,10 @@ export function Notch() {
   useEffect(() => {
     expandedRef.current = expanded;
   }, [expanded]);
+
+  useEffect(() => {
+    pinnedRef.current = pinned;
+  }, [pinned]);
 
   useEffect(() => {
     tabRef.current = tab;
@@ -386,6 +426,9 @@ export function Notch() {
         if (cancelled) return;
         settingsRef.current = loaded;
         setSettings(loaded);
+        // Applies the saved startup card exactly once; a click made while the
+        // file was loading, or a later preference change, is never overwritten.
+        setMiniBoxSelection((current) => applyStartupMiniBox(current, loaded.homeMiniBox));
         setSettingsReady(true);
       })
       .catch((error) => {
@@ -396,6 +439,27 @@ export function Notch() {
       cancelled = true;
     };
   }, []);
+
+  // One fetch after settings load, then at most an hourly automatic refresh.
+  // Nothing runs while Weather is off or no city is saved, and the interval is
+  // cleared on disable so Home never waits on the provider.
+  useEffect(() => {
+    weatherRequest.current += 1;
+    setWeatherSnapshot(null);
+    setWeatherError(null);
+    setWeatherLoading(false);
+    if (!settings.weatherEnabled || !settings.weatherLocation) return;
+    void refreshWeather(false);
+    const interval = window.setInterval(() => void refreshWeather(false), 60 * 60 * 1000);
+    return () => window.clearInterval(interval);
+  }, [settings.weatherEnabled, settings.weatherLocation, refreshWeather]);
+
+  useEffect(
+    () => () => {
+      window.clearTimeout(eventNoticeTimer.current);
+    },
+    [],
+  );
 
   // Global hotkey registration failures are reported by Rust at startup and
   // after every settings change; keep the latest state for the Settings tab.
@@ -467,17 +531,14 @@ export function Notch() {
 
   // Session pointers live in settings.json so the same note reopens after a
   // restart. The session itself (text, queue, caret, scroll) lives above tabs.
-  const persistNoteSession = useCallback(
-    (lastId: string | null, lastEditedMs: number) => {
-      const current = settingsRef.current;
-      if (current.notesLastId === lastId && current.notesLastEditedMs === lastEditedMs) return;
-      updateSettings({ ...current, notesLastId: lastId, notesLastEditedMs: lastEditedMs });
-    },
-    [updateSettings],
-  );
+  // Notes are session-only; do not persist last-note pointers across launches.
+  const persistNoteSession = useCallback((_lastId: string | null, _lastEditedMs: number) => {
+    // intentionally no-op
+  }, []);
   const noteSession = useNoteSession({
     getSettings: () => settingsRef.current,
     persist: persistNoteSession,
+    service: noteService,
   });
 
   // Opening/reopening Notes applies the "last note vs fresh draft" rule.
@@ -560,10 +621,13 @@ export function Notch() {
   }, [reminderActivity, register, remove]);
 
   // A transition starts a fresh 4 s slot; percent updates only refresh the
-  // visible slot, so they never restart the store's TTL timer.
+  // visible slot, so they never restart the store's TTL timer. The subscription
+  // itself always runs so the Home battery card stays current even when the
+  // compact charging slot is disabled.
   useEffect(() => {
     let disposed = false;
     let stop: (() => void) | undefined;
+    const compactPower = settings.compactBar && settings.compactCharging;
 
     const stopPower = () => {
       powerVisible.current = false;
@@ -572,14 +636,23 @@ export function Notch() {
       remove("charging");
     };
 
-    if (!settings.compactBar || !settings.compactCharging) {
-      stopPower();
-      return;
-    }
+    if (!compactPower) stopPower();
+
+    // Startup on the event channel is silent, so read the current state once.
+    void powerService
+      .snapshot()
+      .then((state) => {
+        if (disposed || !state) return;
+        // A real event that arrived first must not be replaced by the snapshot.
+        setPowerState((current) => current ?? state);
+      })
+      .catch((error) => debugLog(`[power] snapshot failed: ${String(error)}`));
 
     void powerService
       .subscribe((state) => {
         if (disposed) return;
+        setPowerState(state);
+        if (!compactPower) return;
         const debug = powerDebugEnabled();
 
         if (debug) {
@@ -724,7 +797,8 @@ export function Notch() {
     };
   }, [changeTab]);
 
-  const close = useCallback(() => {
+  const close = useCallback((reason: string = "unknown") => {
+    debugLog(`[ui] close() reason=${reason} expanded=${expandedRef.current} pinned=${pinnedRef.current} tab=${tabRef.current}`);
     if (tabRef.current === "notes") void notesFlushRef.current();
     window.clearTimeout(focusTimer.current);
     window.clearTimeout(dissolveTimer.current);
@@ -744,7 +818,7 @@ export function Notch() {
       window.clearTimeout(leaveTimer.current);
       const pinned = request.pinned ?? true;
       if (expandedRef.current && tabRef.current === "notes") {
-        close();
+        close("open-notes-toggle");
         return;
       }
       void notesFlushRef.current();
@@ -766,7 +840,7 @@ export function Notch() {
   /** Start/Record collapse the panel into the live bar after a short beat. */
   const collapseIntoBar = useCallback(() => {
     window.clearTimeout(dissolveTimer.current);
-    dissolveTimer.current = window.setTimeout(() => close(), 450);
+    dissolveTimer.current = window.setTimeout(() => close("dissolve-timer"), 450);
   }, [close]);
 
   /** Start/Restart only collapse when the compact timer bar is enabled. */
@@ -787,8 +861,9 @@ export function Notch() {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void onCloseRequest(() => {
-      close();
+    void onCloseRequest((request) => {
+      debugLog(`[ui] close-request handler source=${request?.source ?? "?"} expanded=${expandedRef.current} pinned=${pinnedRef.current}`);
+      close(`close-request:${request?.source ?? "unknown"}`);
     }).then((stop) => {
       if (disposed) stop();
       else unlisten = stop;
@@ -865,7 +940,7 @@ export function Notch() {
         return;
       }
       lastAlt = 0;
-      if (event.key === "Escape") close();
+      if (event.key === "Escape") close("escape-key");
       if (!settings.altAlt || settings.shortcut === "Alt Alt" || event.repeat) return;
       const key =
         event.key === " "
@@ -895,8 +970,10 @@ export function Notch() {
         expandedRef.current &&
         panelRef.current &&
         !panelRef.current.contains(event.target as Node)
-      )
-        close();
+      ) {
+        debugLog(`[ui] pointerdown outside panel target=${(event.target as HTMLElement)?.tagName ?? "?"} pinned=${pinnedRef.current}`);
+        close("pointerdown-outside");
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
@@ -927,16 +1004,17 @@ export function Notch() {
   const openFromEdge = () => {
     // The real app opens from the Rust hot-zone poll; this 1 px strip only
     // drives the browser prototype.
-    if (isTauriApp) return;
+    if (isTauriApp || !settingsRef.current.topEdge) return;
     window.clearTimeout(leaveTimer.current);
     window.clearTimeout(hoverTimer.current);
     hoverTimer.current = window.setTimeout(() => setExpanded(true), 180);
   };
 
-  const enterPanel = () => {
+  const enterPanel = (event?: ReactPointerEvent<HTMLDivElement>) => {
+    if (event) pointerRef.current = { x: event.clientX, y: event.clientY };
     window.clearTimeout(leaveTimer.current);
     window.clearTimeout(hoverTimer.current);
-    if (compact && !expanded && topActivity?.hover === "expand") {
+    if (settingsRef.current.topEdge && compact && !expanded && topActivity?.hover === "expand") {
       changeTab(topActivity.expandTab ?? "home");
       setExpanded(true);
     }
@@ -960,9 +1038,22 @@ export function Notch() {
     [barMaxWidth, compact],
   );
 
-  const leaveTarget = () => {
+  const leaveTarget = (point?: { x: number; y: number }, source = "pointerleave") => {
     window.clearTimeout(hoverTimer.current);
-    if (!pinned) leaveTimer.current = window.setTimeout(() => setExpanded(false), 400);
+    if (pinnedRef.current) return;
+    if (point) pointerRef.current = point;
+    window.clearTimeout(leaveTimer.current);
+    leaveTimer.current = window.setTimeout(() => {
+      if (pinnedRef.current) return;
+      // A native resize can emit pointerleave while the cursor still sits
+      // over the panel; only close when the pointer really ended up outside.
+      const panel = panelRef.current;
+      const last = pointerRef.current;
+      if (panel && last && pointerInside(panel.getBoundingClientRect(), last)) return;
+      debugLog(`[ui] leaveTarget collapse source=${source} expanded=${expandedRef.current} pinned=${pinnedRef.current} hasPoint=${Boolean(last)}`);
+      setPinned(false);
+      setExpanded(false);
+    }, HOVER_LEAVE_GRACE_MS);
   };
 
   const skip = (direction: number) => {
@@ -1003,11 +1094,6 @@ export function Notch() {
     void mediaService.seek(Math.round(value * 1000));
   };
 
-  const openNewNote = () => {
-    changeTab("notes");
-    void noteSession.startNewNote();
-  };
-
   const connectCalendar = (_provider: CalendarProvider) => {
     updateSettings({ ...settingsRef.current, noCalendars: false });
   };
@@ -1020,64 +1106,93 @@ export function Notch() {
     void calendarReadService.setCalendarVisible(accountId, calendarId, visible);
   };
 
-  const saveCalendarEvent = (id: string | null, draft: LocalEventDraft) => {
-    const action = id
-      ? calendarReadService.updateEvent(id, draft)
-      : calendarReadService.addEvent(draft);
-    void action.catch(() => debugLog("calendar save failed"));
+  const showEventNotice = (kind: "success" | "error", text: string) => {
+    setEventNotice({ kind, text });
+    window.clearTimeout(eventNoticeTimer.current);
+    eventNoticeTimer.current = window.setTimeout(() => setEventNotice(null), 4000);
   };
 
-  const deleteCalendarEvent = (event: CalendarEventView) => {
-    void calendarReadService.deleteEvent(event.id).catch(() => debugLog("calendar delete failed"));
+  const openEventEditor = (event: CalendarEventView | null, fromHome: boolean) => {
+    editorFromHome.current = fromHome;
+    setCalendarEditor({ open: true, event });
+  };
+
+  /** Never reports success before the backend persisted and republished. */
+  const saveCalendarEvent = async (id: string | null, draft: LocalEventDraft) => {
+    if (id) await calendarReadService.updateEvent(id, draft);
+    else await calendarReadService.addEvent(draft);
+    await refreshCalendar();
+    if (editorFromHome.current) {
+      editorFromHome.current = false;
+      showEventNotice("success", id ? "Event updated" : "Event saved");
+      changeTab("home");
+    }
+  };
+
+  const deleteCalendarEvent = async (event: CalendarEventView) => {
+    await calendarReadService.deleteEvent(event.id);
+    await refreshCalendar();
+    if (editorFromHome.current) {
+      editorFromHome.current = false;
+      showEventNotice("success", "Event deleted");
+      changeTab("home");
+    }
+  };
+
+  const addEventFromHome = () => {
+    openEventEditor(null, true);
+    changeTab("calendar");
+  };
+
+  const editEventFromHome = (event: CalendarEventView) => {
+    if (!event.isEditable) return;
+    openEventEditor(event, true);
+    changeTab("calendar");
+  };
+
+  const weather = {
+    enabled: settings.weatherEnabled,
+    location: settings.weatherLocation,
+    snapshot: weatherSnapshot,
+    loading: weatherLoading,
+    error: weatherError,
   };
 
   const joinCalendarEvent = (event: CalendarEventView) => {
     joinMeeting(event.meetingUrl);
   };
 
-  const showIdleHome = isMockMode ? !playing && !upcomingEvent : !mediaReady || !realTrack;
+  const musicActive = isMockMode ? playing : mediaReady && realTrack != null;
 
-  const home = showIdleHome ? (
-    <IdleHome
-      onTimer={() => changeTab("timer")}
-      onNote={openNewNote}
-      onSnip={() => changeTab("capture")}
+  const home = (
+    <HomeView
+      musicActive={musicActive}
+      track={track}
+      playing={playing}
+      progress={progress}
+      volume={volume}
+      activeMiniBox={activeMiniBox}
+      onSelectMiniBox={handleSelectMiniBox}
+      events={upcomingEvents}
+      calendarLoading={rawCalendarSnapshot === null && rawCalendarError === null}
+      calendarError={rawCalendarError ?? calendarSnapshotError(rawCalendarSnapshot)}
+      eventNotice={eventNotice}
+      power={powerState}
+      weather={weather}
+      onPlayingChange={togglePlayback}
+      onSkip={skip}
+      onScrub={scrub}
+      onScrubCommit={commitScrub}
+      onVolumeChange={setVolume}
+      onAddEvent={addEventFromHome}
+      onJoinEvent={joinCalendarEvent}
+      onEditEvent={editEventFromHome}
+      onRefreshWeather={() => void refreshWeather(true)}
+      onSetupWeather={() => changeTab("settings")}
+      onWeatherAttribution={() =>
+        void weatherService.openAttribution().catch(() => debugLog("weather link failed"))
+      }
     />
-  ) : (
-    <motion.div layout className="flex h-[120px] gap-2 px-1">
-      {track && (
-        <MusicCard
-          track={track}
-          playing={playing}
-          progress={progress}
-          volume={volume}
-          onPlayingChange={togglePlayback}
-          onSkip={skip}
-          onScrub={scrub}
-          onScrubCommit={commitScrub}
-          onVolumeChange={setVolume}
-        />
-      )}
-      <AnimatePresence initial={false}>
-        {upcomingEvent && (
-          <motion.div
-            layout
-            className="overflow-hidden"
-            initial={{ opacity: 0, width: 0, filter: "blur(5px)" }}
-            animate={{ opacity: 1, width: 148, filter: "blur(0px)" }}
-            exit={{ opacity: 0, width: 0, filter: "blur(5px)" }}
-            transition={{ type: "spring", stiffness: 380, damping: 30, mass: 0.9 }}
-          >
-            <EventCard
-              event={upcomingEvent ?? null}
-              eventCount={events.length}
-              onAdd={() => changeTab("calendar")}
-              onJoin={joinCalendarEvent}
-            />
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </motion.div>
   );
 
   const content: Record<TabId, React.ReactNode> = {
@@ -1092,9 +1207,13 @@ export function Notch() {
         <CalendarView
           snapshot={calendarSnapshot}
           events={events}
-          onAdd={() => undefined}
+          onAdd={() => {
+            editorFromHome.current = false;
+          }}
           onConnect={connectCalendar}
-          onEdit={() => undefined}
+          onEdit={() => {
+            editorFromHome.current = false;
+          }}
           onSave={saveCalendarEvent}
           onDelete={deleteCalendarEvent}
           onToggleCalendar={toggleCalendar}
@@ -1102,6 +1221,11 @@ export function Notch() {
           onJoin={joinCalendarEvent}
           onImportStart={handlePickerStart}
           realMode={!isMockMode}
+          editor={calendarEditor}
+          onEditorChange={(next) => {
+            if (!next.open) editorFromHome.current = false;
+            setCalendarEditor(next);
+          }}
         />
       </ErrorBoundary>
     ),
@@ -1151,6 +1275,9 @@ export function Notch() {
           onRemoveImport={(calendarId) => calendarReadService.removeLocalImport(calendarId)}
           onImportStart={handlePickerStart}
           realMode={!isMockMode}
+          onWeatherAttribution={() =>
+            void weatherService.openAttribution().catch(() => debugLog("weather link failed"))
+          }
         />
       </ErrorBoundary>
     ),
@@ -1163,7 +1290,7 @@ export function Notch() {
           aria-label="Open notch"
           className="pointer-events-auto absolute left-1/2 top-0 h-1 w-60 -translate-x-1/2"
           onPointerEnter={openFromEdge}
-          onPointerLeave={leaveTarget}
+          onPointerLeave={() => leaveTarget()}
         />
       )}
       <motion.div
@@ -1174,9 +1301,19 @@ export function Notch() {
           surface === "idle" ? "pointer-events-none" : "pointer-events-auto"
         } ${surface === "idle" ? "" : "shadow-[0_12px_34px_rgba(0,0,0,.36)]"}`}
         onPointerEnter={enterPanel}
-        onPointerLeave={leaveTarget}
+        onPointerMove={(event) => {
+          pointerRef.current = { x: event.clientX, y: event.clientY };
+        }}
+        onPointerLeave={(event) => leaveTarget({ x: event.clientX, y: event.clientY })}
         animate={{
-          width: surface === "open" ? 480 : surface === "compact" ? barWidth : IDLE_BAR_WIDTH,
+          width:
+            surface === "open"
+              ? tab === "home"
+                ? HOME_PANEL_WIDTH
+                : DEFAULT_PANEL_WIDTH
+              : surface === "compact"
+                ? barWidth
+                : IDLE_BAR_WIDTH,
           height:
             surface === "open"
               ? panelHeight
@@ -1188,10 +1325,10 @@ export function Notch() {
           borderBottomRightRadius: surface === "open" ? 22 : surface === "compact" ? 15 : 2,
         }}
         transition={{
-          width: reducedMotion ? { duration: 0.15 } : SURFACE_SPRING,
-          height: reducedMotion ? { duration: 0.15 } : SURFACE_SPRING,
-          borderBottomLeftRadius: reducedMotion ? { duration: 0.15 } : SURFACE_SPRING,
-          borderBottomRightRadius: reducedMotion ? { duration: 0.15 } : SURFACE_SPRING,
+          width: surfaceTransition(reducedMotion),
+          height: surfaceTransition(reducedMotion),
+          borderBottomLeftRadius: surfaceTransition(reducedMotion),
+          borderBottomRightRadius: surfaceTransition(reducedMotion),
           opacity: reducedMotion ? { duration: 0.15 } : { duration: 0.22, ease: CONTENT_EASE },
         }}
       >
@@ -1199,52 +1336,37 @@ export function Notch() {
           {surface === "open" ? (
             <motion.div
               key="panel"
-              className="absolute inset-0 overflow-hidden px-2.5 pt-2.5"
+              className="absolute inset-0 flex flex-col overflow-hidden px-2.5 pt-2.5"
               style={{
                 borderBottomLeftRadius: "inherit",
                 borderBottomRightRadius: "inherit",
               }}
-              initial={
-                reducedMotion
-                  ? { opacity: 0 }
-                  : { opacity: 0, filter: "blur(6px)", y: 6, scale: 0.985 }
-              }
-              animate={
-                reducedMotion ? { opacity: 1 } : { opacity: 1, filter: "blur(0px)", y: 0, scale: 1 }
-              }
+              initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.985 }}
+              animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
               exit={
                 reducedMotion
                   ? { opacity: 0, transition: { duration: 0.15 } }
-                  : {
-                      opacity: 0,
-                      filter: "blur(6px)",
-                      scale: 0.985,
-                      transition: { duration: 0.12 },
-                    }
+                  : { opacity: 0, scale: 0.985, transition: { duration: 0.12 } }
               }
-              transition={{
-                delay: reducedMotion ? 0 : 0.13,
-                duration: reducedMotion ? 0.15 : 0.24,
-                ease: CONTENT_EASE,
-              }}
+              transition={{ delay: reducedMotion ? 0 : 0.1, ...contentTransition(reducedMotion) }}
               onClick={(event) => {
                 event.stopPropagation();
                 if (!(event.target as HTMLElement).closest("button, input, textarea"))
                   setPinned(true);
               }}
             >
-              <TopBar active={tab} onChange={changeTab} />
-              <div className="mt-1.5">
-                <AnimatePresence mode="wait">
+              <div className="shrink-0">
+                <TopBar active={tab} onChange={changeTab} />
+              </div>
+              <div className="relative mt-1.5 min-h-0 flex-1">
+                <AnimatePresence initial={false}>
                   <motion.div
                     key={tab}
-                    initial={{ opacity: 0, filter: "blur(6px)", y: 8 }}
-                    animate={{ opacity: 1, filter: "blur(0px)", y: 0 }}
-                    exit={{ opacity: 0, filter: "blur(5px)", transition: { duration: 0.12 } }}
-                    transition={{
-                      duration: reducedMotion ? 0.15 : 0.22,
-                      ease: CONTENT_EASE,
-                    }}
+                    className="absolute inset-x-0 top-0"
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    exit={{ opacity: 0 }}
+                    transition={contentTransition(reducedMotion)}
                   >
                     {content[tab]}
                   </motion.div>
@@ -1255,27 +1377,14 @@ export function Notch() {
             <motion.div
               key="compact"
               className="absolute inset-x-0 top-0 flex h-[30px] justify-center"
-              initial={
-                reducedMotion ? { opacity: 0 } : { opacity: 0, filter: "blur(6px)", scale: 1.03 }
-              }
-              animate={
-                reducedMotion ? { opacity: 1 } : { opacity: 1, filter: "blur(0px)", scale: 1 }
-              }
+              initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 1.03 }}
+              animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
               exit={
                 reducedMotion
                   ? { opacity: 0, transition: { duration: 0.15 } }
-                  : {
-                      opacity: 0,
-                      filter: "blur(6px)",
-                      scale: 1.03,
-                      transition: { duration: 0.16 },
-                    }
+                  : { opacity: 0, scale: 1.03, transition: { duration: 0.16 } }
               }
-              transition={{
-                delay: reducedMotion ? 0 : 0.08,
-                duration: reducedMotion ? 0.15 : 0.22,
-                ease: CONTENT_EASE,
-              }}
+              transition={{ delay: reducedMotion ? 0 : 0.06, ...contentTransition(reducedMotion) }}
             >
               <CompactBar
                 activity={topActivity}

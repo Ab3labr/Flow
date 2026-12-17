@@ -11,6 +11,7 @@ mod timer;
 mod notes;
 pub mod performance;
 mod triggers;
+mod weather;
 mod window_mode;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -44,6 +45,7 @@ pub fn run() {
       notes::notes_reveal,
       hotkeys_status,
       fullscreen_active,
+      power_snapshot,
       // Phase 6A + later local Calendar integration.
       calendar::state::calendar_get_state,
       calendar::state::calendar_add_event,
@@ -58,6 +60,9 @@ pub fn run() {
       calendar::state::calendar_remove_local_import,
       performance::performance_snapshot,
       performance::performance_ready,
+      weather_search,
+      weather_snapshot,
+      weather_open_attribution,
     ])
     .plugin(tauri_plugin_notification::init())
     .plugin(tauri_plugin_dialog::init())
@@ -116,6 +121,7 @@ pub fn run() {
           state.inner(),
           window_mode::UiMode::Idle,
           window_mode::UiPhase::Stable,
+          None,
           0.0,
           0.0,
           0.0,
@@ -301,6 +307,59 @@ pub mod settings {
     720
   }
 
+  /// Home card shown when Float starts. Unknown saved values are treated as
+  /// Calendar instead of rejecting the whole settings file.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+  #[serde(rename_all = "camelCase")]
+  pub enum HomeMiniBox {
+    #[default]
+    Calendar,
+    Events,
+    Weather,
+    Battery,
+  }
+
+  fn default_home_mini_box() -> HomeMiniBox {
+    HomeMiniBox::Calendar
+  }
+
+  fn deserialize_home_mini_box<'de, D>(deserializer: D) -> Result<HomeMiniBox, D::Error>
+  where
+    D: serde::Deserializer<'de>,
+  {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value.as_str() {
+      Some("events") => HomeMiniBox::Events,
+      Some("weather") => HomeMiniBox::Weather,
+      Some("battery") => HomeMiniBox::Battery,
+      _ => HomeMiniBox::Calendar,
+    })
+  }
+
+  /// A hand-edited or older value must not disable Weather or kill the file.
+  fn deserialize_weather_enabled<'de, D>(deserializer: D) -> Result<bool, D::Error>
+  where
+    D: serde::Deserializer<'de>,
+  {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_bool().unwrap_or(false))
+  }
+
+  /// Invalid coordinates are dropped instead of being sent to a provider.
+  fn deserialize_weather_location<'de, D>(
+    deserializer: D,
+  ) -> Result<Option<crate::weather::WeatherLocation>, D::Error>
+  where
+    D: serde::Deserializer<'de>,
+  {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(
+      serde_json::from_value::<crate::weather::WeatherLocation>(value)
+        .ok()
+        .filter(crate::weather::WeatherLocation::is_usable),
+    )
+  }
+
   /// Shared with the frontend: the same camelCase names, and every
   /// `#[serde(default)]` below keeps a partial settings.json usable. Old keys
   /// from earlier versions ("fullscreen", "launch") are simply ignored.
@@ -331,6 +390,9 @@ pub mod settings {
     pub compact_charging: bool,
     #[serde(default = "default_true")]
     pub compact_privacy: bool,
+    /// Browser-owned SMTC sessions in the compact bar (off by default).
+    #[serde(default)]
+    pub compact_browser_media: bool,
     #[serde(default = "default_shortcut")]
     pub shortcut: String,
     #[serde(default = "default_true")]
@@ -365,6 +427,24 @@ pub mod settings {
     /// Overlay corner; unknown values fall back to top-right.
     #[serde(default)]
     pub performance_position: crate::performance::OverlayPosition,
+    /// Default Home mini-box on startup (Calendar for existing installs).
+    #[serde(
+      default = "default_home_mini_box",
+      deserialize_with = "deserialize_home_mini_box"
+    )]
+    pub home_mini_box: HomeMiniBox,
+    /// Opt-in Open-Meteo weather; off for every existing install.
+    #[serde(
+      default,
+      deserialize_with = "deserialize_weather_enabled"
+    )]
+    pub weather_enabled: bool,
+    /// Explicitly selected city; never inferred from the machine.
+    #[serde(
+      default,
+      deserialize_with = "deserialize_weather_location"
+    )]
+    pub weather_location: Option<crate::weather::WeatherLocation>,
   }
 
   /// Must agree with the serde defaults above: `#[derive(Default)]` would turn
@@ -384,6 +464,7 @@ pub mod settings {
         compact_recording: true,
         compact_charging: true,
         compact_privacy: true,
+        compact_browser_media: false,
         shortcut: default_shortcut(),
         hotkeys_enabled: true,
         hotkey_notes: default_hotkey_notes(),
@@ -397,6 +478,9 @@ pub mod settings {
         performance_creative_detection: false,
         performance_fps: false,
         performance_position: crate::performance::OverlayPosition::TopRight,
+        home_mini_box: HomeMiniBox::Calendar,
+        weather_enabled: false,
+        weather_location: None,
       }
     }
   }
@@ -482,6 +566,15 @@ pub mod settings {
     read_live(crate::performance::PerformanceSettings::from_notch)
   }
 
+  /// Weather is gated in the backend too, not just by the card being visible.
+  pub fn weather_enabled() -> bool {
+    read_live(|notch| notch.weather_enabled)
+  }
+
+  pub fn weather_location() -> Option<crate::weather::WeatherLocation> {
+    read_live(|notch| notch.weather_location.clone())
+  }
+
   pub fn set_live(notch: &NotchSettings) {
     let mut guard = match LIVE.write() {
       Ok(guard) => guard,
@@ -516,6 +609,7 @@ pub mod settings {
       "compactRecording": true,
       "compactCharging": true,
       "compactPrivacy": true,
+      "compactBrowserMedia": false,
       "shortcut": "Alt Alt",
       "hotkeysEnabled": true,
       "hotkeyNotes": "Alt+N",
@@ -528,7 +622,10 @@ pub mod settings {
       "performanceGameDetection": false,
       "performanceCreativeDetection": false,
       "performanceFps": false,
-      "performancePosition": "topRight"
+      "performancePosition": "topRight",
+      "homeMiniBox": "calendar",
+      "weatherEnabled": false,
+      "weatherLocation": null
     },
     "notesFolder": null,
     "calendarAccounts": [],
@@ -760,6 +857,7 @@ pub mod settings {
       assert!(notch.compact_recording);
       assert!(notch.compact_charging);
       assert!(notch.compact_privacy);
+      assert!(!notch.compact_browser_media);
       assert_eq!(notch.shortcut, "Alt Alt");
       assert!(notch.hotkeys_enabled);
       assert_eq!(notch.hotkey_notes, "Alt+N");
@@ -784,6 +882,7 @@ pub mod settings {
       assert!(notch.compact_recording);
       assert!(notch.compact_charging);
       assert!(notch.compact_privacy);
+      assert!(!notch.compact_browser_media);
       assert_eq!(notch.shortcut, "Ctrl + Shift + Space");
       assert!(notch.hotkeys_enabled);
       assert_eq!(notch.hotkey_notes, "Alt+N");
@@ -797,6 +896,16 @@ pub mod settings {
         serde_json::from_str(r#"{ "fullscreen": false, "launch": false }"#).unwrap();
       assert!(notch.hide_in_fullscreen);
       assert!(notch.launch_at_startup);
+    }
+
+    #[test]
+    fn browser_media_setting_round_trips_with_camel_case() {
+      let mut notch = NotchSettings::default();
+      notch.compact_browser_media = true;
+      let json = serde_json::to_string(&notch).unwrap();
+      assert!(json.contains(r#""compactBrowserMedia":true"#));
+      let restored: NotchSettings = serde_json::from_str(&json).unwrap();
+      assert!(restored.compact_browser_media);
     }
 
     #[test]
@@ -814,6 +923,7 @@ pub mod settings {
       assert!(notch.compact_recording);
       assert!(notch.compact_charging);
       assert!(notch.compact_privacy);
+      assert!(!notch.compact_browser_media);
       assert_eq!(notch.shortcut, "Alt Alt");
       assert!(notch.hotkeys_enabled);
       assert_eq!(notch.hotkey_notes, "Alt+N");
@@ -822,6 +932,118 @@ pub mod settings {
       assert_eq!(notch.notes_new_after_minutes, 720);
       assert_eq!(notch.notes_last_id, None);
       assert_eq!(notch.notes_last_edited_ms, 0);
+    }
+
+    #[test]
+    fn home_mini_box_defaults_to_calendar_for_existing_settings() {
+      let notch: NotchSettings = serde_json::from_str("{}").unwrap();
+      assert_eq!(notch.home_mini_box, HomeMiniBox::Calendar);
+      assert_eq!(NotchSettings::default().home_mini_box, HomeMiniBox::Calendar);
+    }
+
+    #[test]
+    fn unknown_home_mini_box_values_fall_back_to_calendar() {
+      let unknown: NotchSettings =
+        serde_json::from_str(r#"{ "homeMiniBox": "moon" }"#).unwrap();
+      assert_eq!(unknown.home_mini_box, HomeMiniBox::Calendar);
+
+      let wrong_type: NotchSettings =
+        serde_json::from_str(r#"{ "homeMiniBox": 42 }"#).unwrap();
+      assert_eq!(wrong_type.home_mini_box, HomeMiniBox::Calendar);
+
+      // The rest of the file must still load instead of being discarded.
+      let preserved: NotchSettings = serde_json::from_str(
+        r#"{ "homeMiniBox": "moon", "shortcut": "Ctrl + Alt + Space" }"#,
+      )
+      .unwrap();
+      assert_eq!(preserved.shortcut, "Ctrl + Alt + Space");
+    }
+
+    #[test]
+    fn home_mini_box_round_trips_every_choice() {
+      for (choice, wire) in [
+        (HomeMiniBox::Calendar, "calendar"),
+        (HomeMiniBox::Events, "events"),
+        (HomeMiniBox::Weather, "weather"),
+        (HomeMiniBox::Battery, "battery"),
+      ] {
+        let mut notch = NotchSettings::default();
+        notch.home_mini_box = choice;
+        let json = serde_json::to_string(&notch).unwrap();
+        assert!(json.contains(&format!(r#""homeMiniBox":"{wire}""#)));
+        let back: NotchSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.home_mini_box, choice);
+      }
+    }
+
+    #[test]
+    fn home_mini_box_survives_a_disk_save_and_load() {
+      let dir = temp_dir("mini-box");
+      let mut incoming = AppSettings::default();
+      incoming.notch.home_mini_box = HomeMiniBox::Battery;
+      save_from_frontend_at(&dir, incoming).unwrap();
+
+      let disk = load_from_dir(&dir);
+      assert_eq!(disk.notch.home_mini_box, HomeMiniBox::Battery);
+      let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weather_is_off_by_default_for_existing_installs() {
+      let notch: NotchSettings = serde_json::from_str("{ \"homeMiniBox\": \"calendar\" }").unwrap();
+      assert!(!notch.weather_enabled);
+      assert!(notch.weather_location.is_none());
+
+      let defaults = NotchSettings::default();
+      assert!(!defaults.weather_enabled);
+      assert!(defaults.weather_location.is_none());
+
+      let weather: NotchSettings =
+        serde_json::from_str(r#"{ "homeMiniBox": "weather" }"#).unwrap();
+      assert_eq!(weather.home_mini_box, HomeMiniBox::Weather);
+    }
+
+    #[test]
+    fn invalid_weather_settings_fall_back_without_losing_other_fields() {
+      let bad_location: NotchSettings = serde_json::from_str(
+        r#"{
+          "weatherEnabled": "yes",
+          "weatherLocation": { "name": "", "latitude": 999, "longitude": 0, "timezone": "" },
+          "shortcut": "Ctrl + Alt + Space"
+        }"#,
+      )
+      .unwrap();
+      assert!(!bad_location.weather_enabled);
+      assert!(bad_location.weather_location.is_none());
+      assert_eq!(bad_location.shortcut, "Ctrl + Alt + Space");
+
+      let wrong_type: NotchSettings =
+        serde_json::from_str(r#"{ "weatherLocation": 42 }"#).unwrap();
+      assert!(wrong_type.weather_location.is_none());
+    }
+
+    #[test]
+    fn weather_settings_survive_a_disk_save_and_load() {
+      let dir = temp_dir("weather-settings");
+      let mut incoming = AppSettings::default();
+      incoming.notch.weather_enabled = true;
+      incoming.notch.weather_location = Some(crate::weather::WeatherLocation {
+        name: "Berlin".to_string(),
+        latitude: 52.52437,
+        longitude: 13.41053,
+        timezone: "Europe/Berlin".to_string(),
+        country: Some("Germany".to_string()),
+        admin1: Some("Land Berlin".to_string()),
+      });
+      save_from_frontend_at(&dir, incoming).unwrap();
+
+      let disk = load_from_dir(&dir);
+      assert!(disk.notch.weather_enabled);
+      let place = disk.notch.weather_location.unwrap();
+      assert_eq!(place.name, "Berlin");
+      assert_eq!(place.latitude, 52.52437);
+      assert_eq!(place.timezone, "Europe/Berlin");
+      let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -896,6 +1118,7 @@ pub mod settings {
       assert!(notch.compact_recording);
       assert!(notch.compact_charging);
       assert!(notch.compact_privacy);
+      assert!(!notch.compact_browser_media);
       assert_eq!(notch.shortcut, "Alt Alt");
       assert!(notch.hotkeys_enabled);
       assert_eq!(notch.hotkey_notes, "Alt+N");
@@ -1037,6 +1260,53 @@ fn fullscreen_active() -> bool {
 #[tauri::command]
 fn hotkeys_status() -> hotkeys::HotkeyFailures {
   hotkeys::status()
+}
+
+/// One-shot AC/battery read for the Home battery card. Transition events stay
+/// on `power-state`; this never polls and never emits an activity.
+#[tauri::command]
+fn power_snapshot() -> Option<power::PowerPayload> {
+  power::snapshot()
+}
+
+fn now_ms() -> i64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|duration| duration.as_millis() as i64)
+    .unwrap_or(0)
+}
+
+/// Explicit city search. Gated by the live Weather toggle so a disabled
+/// install can never send the typed city to Open-Meteo.
+#[tauri::command]
+async fn weather_search(query: String) -> Result<Vec<weather::WeatherLocation>, String> {
+  let enabled = settings::weather_enabled();
+  tauri::async_runtime::spawn_blocking(move || {
+    weather::search(&weather::NetHttpGet, enabled, &query)
+  })
+  .await
+  .map_err(|_| weather::WeatherError::Unavailable.message().to_string())?
+  .map_err(|error| error.message().to_string())
+}
+
+/// Current conditions for the explicitly selected city. `force` is the manual
+/// refresh action; otherwise a snapshot younger than an hour is reused.
+#[tauri::command]
+async fn weather_snapshot(force: bool) -> Result<weather::WeatherSnapshot, String> {
+  let enabled = settings::weather_enabled();
+  let location = settings::weather_location();
+  tauri::async_runtime::spawn_blocking(move || {
+    weather::snapshot(&weather::NetHttpGet, enabled, location, force, now_ms())
+  })
+  .await
+  .map_err(|_| weather::WeatherError::Unavailable.message().to_string())?
+  .map_err(|error| error.message().to_string())
+}
+
+/// Opens the fixed Open-Meteo attribution page; accepts no URL from the webview.
+#[tauri::command]
+fn weather_open_attribution() -> Result<(), String> {
+  crate::calendar::state::CalendarState::open_url(weather::PROVIDER_URL)
 }
 
 #[tauri::command]

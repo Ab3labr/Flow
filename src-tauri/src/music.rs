@@ -51,6 +51,9 @@ pub struct MediaSnapshot {
   /// Dedicated music app (or a browser playing something with an album).
   /// Gates the compact live bar; the full panel still shows any media.
   pub is_music_app: bool,
+  /// True when SMTC's source app is a browser. The compact bar only accepts
+  /// these when the person enables browser media in Settings.
+  pub is_browser: bool,
   pub album_title: Option<String>,
   pub captured_at_ms: i64,
 }
@@ -67,6 +70,7 @@ impl MediaSnapshot {
       && self.duration_ms == other.duration_ms
       && self.art_data_url == other.art_data_url
       && self.is_music_app == other.is_music_app
+      && self.is_browser == other.is_browser
       && self.album_title == other.album_title
   }
 }
@@ -353,6 +357,12 @@ pub fn session_class(app_id: &str) -> u8 {
   } else {
     SESSION_CLASS_OTHER
   }
+}
+
+/// True for a browser-owned SMTC session. Browser media stays out of the
+/// compact bar unless the person enables the browser-media setting.
+pub fn is_browser(app_id: &str) -> bool {
+  session_class(app_id) == SESSION_CLASS_BROWSER
 }
 
 /// Pure compact-bar gate: dedicated music apps always qualify, browsers only
@@ -712,11 +722,12 @@ pub fn needs_resync(previous: &MediaSnapshot, current: &MediaSnapshot, now_ms: i
 mod imp {
   use super::{
     art_data_url, choose_candidate, corrected_position_ticks, debug_enabled, downscale_jpeg,
-    is_music_app, reencode_png, session_class, sniff_art_format, source_label, ticks_to_ms,
-    track_duration_ms, unix_now, ArtFormat, ArtKey, ChoiceReason, CommandMessage, LastState,
-    MediaCommand, MediaSnapshot, MediaState, SessionHistory, SessionInfo, ART_DOWNSCALE_BYTES,
-    ART_MAX_ORIGINAL_BYTES, ART_RETRY_INTERVAL, ART_RETRY_WINDOW, BROWSER_ALBUM_HEURISTIC,
-    FAST_POLL_INTERVAL, FAST_POLL_WINDOW, POLL_INTERVAL, SESSION_CLASS_BROWSER,
+    is_browser, is_music_app, reencode_png, session_class, sniff_art_format, source_label,
+    ticks_to_ms, track_duration_ms, unix_now, ArtFormat, ArtKey, ChoiceReason, CommandMessage,
+    LastState, MediaCommand, MediaSnapshot, MediaState, SessionHistory, SessionInfo,
+    ART_DOWNSCALE_BYTES, ART_MAX_ORIGINAL_BYTES, ART_RETRY_INTERVAL, ART_RETRY_WINDOW,
+    BROWSER_ALBUM_HEURISTIC, FAST_POLL_INTERVAL, FAST_POLL_WINDOW, POLL_INTERVAL,
+    SESSION_CLASS_BROWSER,
   };
   use std::collections::{HashMap, HashSet};
   use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -1165,6 +1176,7 @@ mod imp {
     }
 
     let music_app = is_music_app(&app_id, album_title.as_deref());
+    let browser = is_browser(&app_id);
     let art_key = ArtKey {
       title: title.clone(),
       artist: artist.clone(),
@@ -1182,6 +1194,7 @@ mod imp {
       duration_ms: track_duration_ms(start, end),
       art_data_url,
       is_music_app: music_app,
+      is_browser: browser,
       album_title,
       captured_at_ms,
     })
@@ -1453,6 +1466,15 @@ mod tests {
     assert_eq!(session_class("MSEdge.exe"), SESSION_CLASS_BROWSER);
     assert_eq!(session_class("Vivaldi.exe"), SESSION_CLASS_BROWSER);
     assert_eq!(session_class("C:\\Program Files\\VLC\\vlc.exe"), SESSION_CLASS_OTHER);
+  }
+
+  #[test]
+  fn browser_owned_sessions_are_flagged_for_the_frontend_gate() {
+    assert!(is_browser("Google.Chrome"));
+    assert!(is_browser("MSEdge.exe"));
+    assert!(is_browser("firefox.exe"));
+    assert!(!is_browser("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
+    assert!(!is_browser("VLC.exe"));
   }
 
   #[test]
@@ -1734,6 +1756,7 @@ mod tests {
       duration_ms: Some(200_000),
       art_data_url: None,
       is_music_app: true,
+      is_browser: false,
       album_title: None,
       captured_at_ms: 10,
     }

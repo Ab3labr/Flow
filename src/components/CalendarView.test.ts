@@ -351,6 +351,87 @@ test("Add opens the editor and saves a LocalEventDraft", async () => {
   }
 });
 
+test("save shows a pending state until persistence resolves", async () => {
+  let resolveSave!: () => void;
+  let saves = 0;
+  const pending = new Promise<void>((resolve) => {
+    resolveSave = resolve;
+  });
+  const view = await mount(
+    CalendarView,
+    baseProps({
+      onSave: () => {
+        saves += 1;
+        return pending;
+      },
+    }),
+  );
+  try {
+    await click(buttons(view.container, "Add")[0]);
+    await setValue(
+      view.container.querySelector<HTMLInputElement>('input[aria-label="Title"]')!,
+      "Standup",
+    );
+    await click(buttons(view.container, "Save")[0]);
+    // The editor must not claim success while the write is still in flight.
+    const saving = buttons(view.container, "Saving…");
+    assert.equal(saving.length, 1);
+    assert.equal(saving[0].disabled, true);
+    assert.equal(saves, 1);
+    assert.ok(view.container.querySelector('input[aria-label="Title"]'));
+
+    resolveSave();
+    await flush();
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("a rejected save keeps the editor open with safe copy and no false success", async () => {
+  const view = await mount(
+    CalendarView,
+    baseProps({
+      onSave: () => Promise.reject(new Error("C:\\Users\\owner\\calendar.json")),
+    }),
+  );
+  try {
+    await click(buttons(view.container, "Add")[0]);
+    await setValue(
+      view.container.querySelector<HTMLInputElement>('input[aria-label="Title"]')!,
+      "Standup",
+    );
+    await click(buttons(view.container, "Save")[0]);
+    await flush();
+    const text = view.container.textContent ?? "";
+    assert.ok(text.includes("Couldn't save event. Try again."));
+    assert.ok(!text.includes("calendar.json"));
+    assert.ok(view.container.querySelector('input[aria-label="Title"]'));
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("a rejected delete keeps the editor open with safe copy", async () => {
+  const value = event("existing", { title: "Existing" });
+  const view = await mount(
+    CalendarView,
+    baseProps({
+      events: [value],
+      onDelete: () => Promise.reject(new Error("disk offline")),
+    }),
+  );
+  try {
+    await click(view.container.querySelector('[aria-label="Edit Existing"]')!);
+    await click(buttons(view.container, "Delete")[0]);
+    await flush();
+    const text = view.container.textContent ?? "";
+    assert.ok(text.includes("Couldn't delete event. Try again."));
+    assert.ok(view.container.querySelector('input[aria-label="Title"]'));
+  } finally {
+    await view.unmount();
+  }
+});
+
 test("event row opens the editor and saves with the event id", async () => {
   const saved: { id: string | null; draft: LocalEventDraft }[] = [];
   const value = event("existing", { title: "Existing" });

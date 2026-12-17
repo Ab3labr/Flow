@@ -9,6 +9,7 @@ import {
   settingsService as tauriSettingsService,
   timerService as tauriTimerService,
   notesService as tauriNotesService,
+  weatherService as tauriWeatherService,
 } from "./tauriServices";
 
 export * from "./types";
@@ -29,5 +30,6 @@ export const calendarReadService = isMockMode
 export const timerService = isMockMode ? mock.timerService : tauriTimerService;
 export const captureService = mock.captureService;
 export const noteService = isMockMode ? mock.noteService : tauriNotesService;
+export const weatherService = isMockMode ? mock.weatherService : tauriWeatherService;
 
 export const settingsService = isMockMode ? mock.settingsService : tauriSettingsService;

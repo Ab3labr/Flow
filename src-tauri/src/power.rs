@@ -67,6 +67,18 @@ impl PowerReading {
   }
 }
 
+/// Current state without an activity transition. Used by the one-shot snapshot
+/// command so a UI can show the battery before any AC change happens.
+fn payload_from_raw(raw: RawPowerStatus) -> Option<PowerPayload> {
+  let reading = PowerReading::from_raw(raw)?;
+  Some(PowerPayload {
+    plugged_in: reading.signal.plugged_in,
+    charging: reading.charging,
+    percent: reading.signal.percent,
+    transition: PowerTransition::None,
+  })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PowerTransition {
@@ -275,6 +287,28 @@ pub fn start(app: tauri::AppHandle) {
 #[cfg(not(windows))]
 pub fn start(_app: tauri::AppHandle) {}
 
+/// Read the current AC/battery state once. This never starts a poller and never
+/// emits a compact-bar activity; it only fills in the first UI reading.
+#[cfg(windows)]
+pub fn snapshot() -> Option<PowerPayload> {
+  use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+
+  let mut status = SYSTEM_POWER_STATUS::default();
+  if unsafe { GetSystemPowerStatus(&mut status) }.is_err() {
+    return None;
+  }
+  payload_from_raw(RawPowerStatus {
+    ac_line_status: status.ACLineStatus,
+    battery_flag: status.BatteryFlag,
+    battery_life_percent: status.BatteryLifePercent,
+  })
+}
+
+#[cfg(not(windows))]
+pub fn snapshot() -> Option<PowerPayload> {
+  None
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -464,5 +498,38 @@ mod tests {
     };
     let status = raw(AC_ONLINE, BATTERY_FLAG_CHARGING, 50);
     assert_eq!(decide(state, status, 1_000), decide(state, status, 1_000));
+  }
+
+  #[test]
+  fn snapshot_payload_has_no_transition() {
+    assert_eq!(
+      payload_from_raw(raw(AC_ONLINE, BATTERY_FLAG_CHARGING, 77)),
+      Some(PowerPayload {
+        plugged_in: true,
+        charging: true,
+        percent: Some(77),
+        transition: PowerTransition::None,
+      })
+    );
+  }
+
+  #[test]
+  fn snapshot_payload_is_absent_without_a_usable_battery() {
+    // No battery at all, and an unknown AC line, are both "no reading".
+    assert_eq!(payload_from_raw(raw(AC_OFFLINE, BATTERY_FLAG_NO_BATTERY, 50)), None);
+    assert_eq!(payload_from_raw(raw(255, 0, 50)), None);
+  }
+
+  #[test]
+  fn snapshot_keeps_an_unknown_percent_as_null() {
+    assert_eq!(
+      payload_from_raw(raw(AC_OFFLINE, 0, PERCENT_UNKNOWN)),
+      Some(PowerPayload {
+        plugged_in: false,
+        charging: false,
+        percent: None,
+        transition: PowerTransition::None,
+      })
+    );
   }
 }

@@ -1,4 +1,4 @@
-import { Note, noteService } from "../services";
+import type { Note } from "../services/types.ts";
 
 /** Hard ceiling for a note body; over this it is not saved. */
 export const MAX_NOTE_BYTES = 2 * 1024 * 1024;
@@ -48,7 +48,9 @@ export function safeNoteList(value: unknown): Note[] {
 /** Both services return different shapes; always resolve to `Note[]`. */
 export function loadNoteList(): Promise<Note[]> {
   try {
-    return Promise.resolve(noteService.list()).then(safeNoteList, () => []);
+    return import("../services/index.ts")
+      .then(({ noteService }) => Promise.resolve(noteService.list()).then(safeNoteList, () => []))
+      .catch(() => []);
   } catch {
     return Promise.resolve([]);
   }

@@ -4,7 +4,10 @@ import { IDLE_BAR_HEIGHT, IDLE_BAR_WIDTH } from "./geometry.ts";
 /** The one visual container's settled state. */
 export type Surface = "idle" | "compact" | "open";
 
+export const DEFAULT_PANEL_WIDTH = 480;
+
 export type WindowGeometry = {
+  panelWidth?: number;
   panelHeight: number;
   barWidth: number;
   barHeight: number;
@@ -25,6 +28,7 @@ export type WindowPlan = {
   /** Physical mode Rust should apply right now (source while collapsing). */
   mode: UiMode;
   phase: UiPhase;
+  panelWidth: number;
   panelHeight: number;
   barWidth: number;
   barHeight: number;
@@ -85,7 +89,9 @@ export function targetKey(target: WindowTarget): string {
         target.geometry.barHeight,
       )}`;
     case "open":
-      return `open:${Math.round(target.geometry.panelHeight * 100)}`;
+      return `open:${Math.round((target.geometry.panelWidth ?? DEFAULT_PANEL_WIDTH) * 100)}:${Math.round(
+        target.geometry.panelHeight * 100,
+      )}`;
   }
 }
 
@@ -101,9 +107,31 @@ function geometryFor(target: WindowTarget): WindowGeometry {
 }
 
 /**
+ * The native window must contain the whole visible morph. Between two open
+ * surfaces (Home 540x232 -> Timer 480x190) both width and height move, so the
+ * physical window uses the larger value of each axis until the animation
+ * settles. Shrinking the native window to the target at the start of a morph
+ * would resize/recentre WebView2 under the still-wide React shell.
+ */
+export function morphEnvelope(from: WindowTarget, to: WindowTarget): WindowGeometry {
+  const a = geometryFor(from);
+  const b = geometryFor(to);
+  return {
+    panelWidth: Math.max(
+      a.panelWidth ?? DEFAULT_PANEL_WIDTH,
+      b.panelWidth ?? DEFAULT_PANEL_WIDTH,
+    ),
+    panelHeight: Math.max(a.panelHeight, b.panelHeight),
+    barWidth: Math.max(a.barWidth, b.barWidth),
+    barHeight: Math.max(a.barHeight, b.barHeight),
+  };
+}
+
+/**
  * Rust should grow before expanding and shrink after collapsing. During a
- * transition it keeps the source mode/geometry and ignores cursor input, so
- * the large transparent window never captures clicks while Morph runs.
+ * transition it keeps a geometry that contains the whole morph and ignores
+ * cursor input, so the large transparent window never captures clicks while
+ * Morph runs.
  */
 export function planWindow(
   transition: WindowTransition | null,
@@ -116,6 +144,7 @@ export function planWindow(
       mode: modeFor(target.surface),
       phase: "stable",
       ...geometry,
+      panelWidth: geometry.panelWidth ?? DEFAULT_PANEL_WIDTH,
       pinned,
       open: target.surface === "open",
     };
@@ -123,11 +152,15 @@ export function planWindow(
 
   const phase = transitionPhase(transition.from, transition.to) ?? "stable";
   const source = phase === "collapsing" ? transition.from : transition.to;
-  const geometry = geometryFor(source);
+  const bothOpen = transition.from.surface === "open" && transition.to.surface === "open";
+  const geometry = bothOpen
+    ? morphEnvelope(transition.from, transition.to)
+    : geometryFor(source);
   return {
     mode: modeFor(source.surface),
     phase,
     ...geometry,
+    panelWidth: geometry.panelWidth ?? DEFAULT_PANEL_WIDTH,
     pinned: source.surface === "open" ? pinned : false,
     open: target.surface === "open",
   };
@@ -143,6 +176,7 @@ export function uiModeArgs(plan: WindowPlan) {
   return {
     mode: plan.mode,
     phase: plan.phase,
+    panelWidth: plan.panelWidth,
     panelHeight: plan.panelHeight,
     pinned: plan.pinned,
     barWidth: plan.barWidth,
@@ -155,7 +189,7 @@ export function uiModeArgs(plan: WindowPlan) {
 export function planKey(plan: WindowPlan): string {
   const dimensions =
     plan.mode === "open"
-      ? `h${Math.round(plan.panelHeight * 100)}`
+      ? `w${Math.round(plan.panelWidth * 100)}h${Math.round(plan.panelHeight * 100)}`
       : plan.mode === "pill"
         ? `w${Math.round(plan.barWidth)}h${Math.round(plan.barHeight)}`
         : "";

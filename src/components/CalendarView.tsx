@@ -17,6 +17,11 @@ import { CalendarEventEditor } from "./CalendarEventEditor";
 import { JoinButton } from "./EventCard";
 import { PressButton } from "./TopBar";
 
+export type CalendarEditorState = {
+  open: boolean;
+  event: CalendarEventView | null;
+};
+
 export function CalendarView({
   snapshot,
   events,
@@ -31,26 +36,36 @@ export function CalendarView({
   onCloseSheet,
   onImportStart,
   realMode = false,
+  editor,
+  onEditorChange,
 }: {
   snapshot: CalendarSnapshot | null;
   events: CalendarEventView[];
   onAdd: () => void;
   onConnect?: (provider: CalendarProvider) => void;
   onEdit: (event: CalendarEventView) => void;
-  onSave: (id: string | null, draft: LocalEventDraft) => void;
-  onDelete: (event: CalendarEventView) => void;
+  onSave: (id: string | null, draft: LocalEventDraft) => Promise<void> | void;
+  onDelete: (event: CalendarEventView) => Promise<void> | void;
   onToggleCalendar: (accountId: string, calendarId: string, visible: boolean) => void;
   onRefresh: () => void;
   onJoin: (event: CalendarEventView) => void;
   onCloseSheet?: () => void;
   onImportStart?: () => void;
   realMode?: boolean;
+  /** Optional controlled editor; Home opens it from the Events card. */
+  editor?: CalendarEditorState;
+  onEditorChange?: (next: CalendarEditorState) => void;
 }) {
   const [connectOpen, setConnectOpen] = useState(false);
-  const [editor, setEditor] = useState<{ open: boolean; event: CalendarEventView | null }>({
+  const [localEditor, setLocalEditor] = useState<CalendarEditorState>({
     open: false,
     event: null,
   });
+  const currentEditor = onEditorChange ? (editor ?? { open: false, event: null }) : localEditor;
+  const setEditor = (next: CalendarEditorState) => {
+    if (onEditorChange) onEditorChange(next);
+    else setLocalEditor(next);
+  };
   const accounts = snapshot?.accounts ?? [];
   const errors = snapshot?.storageErrors ?? [];
   const hasAccounts = accounts.length > 0;
@@ -200,8 +215,8 @@ export function CalendarView({
         realMode={realMode}
       />
       <CalendarEventEditor
-        open={editor.open}
-        event={editor.event}
+        open={currentEditor.open}
+        event={currentEditor.event}
         onClose={() => setEditor({ open: false, event: null })}
         onSave={(id, draft) => onSave(id, draft)}
         onDelete={(event) => onDelete(event)}

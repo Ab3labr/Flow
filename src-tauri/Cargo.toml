@@ -69,3 +69,9 @@ windows = { version = "0.62", features = [
   "Win32_UI_Shell",
 ] }
 trash = "5.4.0"
+
+# Weather (Weather mini-box): narrow blocking HTTPS client for Open-Meteo.
+# Kept Windows-only so non-Windows builds never need a TLS toolchain; the
+# backend still gates every request and the webview never gains network access.
+[target.'cfg(windows)'.dependencies]
+ureq = { version = "3.6", default-features = false, features = ["gzip", "native-tls"] }

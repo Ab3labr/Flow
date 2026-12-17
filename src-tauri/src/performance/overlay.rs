@@ -16,6 +16,7 @@ pub enum OverlayPosition {
   #[default]
   TopRight,
   TopLeft,
+  TopCenter,
   BottomRight,
   BottomLeft,
 }
@@ -25,6 +26,7 @@ impl OverlayPosition {
     match self {
       Self::TopRight => "topRight",
       Self::TopLeft => "topLeft",
+      Self::TopCenter => "topCenter",
       Self::BottomRight => "bottomRight",
       Self::BottomLeft => "bottomLeft",
     }
@@ -35,6 +37,7 @@ impl OverlayPosition {
   pub fn parse(value: &str) -> Self {
     match value {
       "topLeft" | "top-left" => Self::TopLeft,
+      "topCenter" | "top-center" => Self::TopCenter,
       "bottomRight" | "bottom-right" => Self::BottomRight,
       "bottomLeft" | "bottom-left" => Self::BottomLeft,
       _ => Self::TopRight,
@@ -42,7 +45,7 @@ impl OverlayPosition {
   }
 
   pub fn is_top(self) -> bool {
-    matches!(self, Self::TopLeft | Self::TopRight)
+    matches!(self, Self::TopLeft | Self::TopRight | Self::TopCenter)
   }
 
   pub fn is_left(self) -> bool {
@@ -88,10 +91,12 @@ pub fn overlay_rect(position: OverlayPosition, monitor: ScreenRect, scale: f64) 
   let right = left + monitor.width as i32;
   let bottom = top + monitor.height as i32;
 
-  let x = if position.is_left() {
-    left + margin
-  } else {
-    right - width - margin
+  let x = match position {
+    OverlayPosition::TopLeft => left + margin,
+    OverlayPosition::TopCenter => left + (monitor.width as i32 - width) / 2,
+    OverlayPosition::TopRight => right - width - margin,
+    OverlayPosition::BottomLeft => left + margin,
+    OverlayPosition::BottomRight => right - width - margin,
   };
   let y = if position.is_top() {
     top + margin
@@ -172,5 +177,48 @@ mod tests {
     );
     let parsed: OverlayPosition = serde_json::from_str("\"sideways\"").unwrap();
     assert_eq!(parsed, OverlayPosition::TopRight);
+  }
+
+  #[test]
+  fn top_center_horizontally_centers_on_monitor() {
+    let rect = overlay_rect(OverlayPosition::TopCenter, monitor(), 1.0);
+    // monitor: x=1920, y=-200, width=2560, height=1440
+    // overlay: width=680, height=34, margin=14
+    // x should be 1920 + (2560 - 680) / 2 = 1920 + 940 = 2860
+    assert_eq!(rect.x, 2860);
+    // y should be -200 + 14 = -186
+    assert_eq!(rect.y, -186);
+    assert_eq!(rect.width, 680);
+    assert_eq!(rect.height, 34);
+  }
+
+  #[test]
+  fn top_center_dpi_scale_applies() {
+    let rect = overlay_rect(OverlayPosition::TopCenter, monitor(), 1.5);
+    // overlay: width=680*1.5=1020 rounded, height=34*1.5=51 rounded, margin=14*1.5=21 rounded
+    assert_eq!(rect.width, 1020);
+    assert_eq!(rect.height, 51);
+    // x = 1920 + (2560 - 1020) / 2 = 1920 + 770 = 2690
+    assert_eq!(rect.x, 2690);
+    // y = -200 + 21 = -179
+    assert_eq!(rect.y, -179);
+  }
+
+  #[test]
+  fn top_center_invalid_scale_falls_back_to_one() {
+    assert_eq!(
+      overlay_rect(OverlayPosition::TopCenter, monitor(), 0.0),
+      overlay_rect(OverlayPosition::TopCenter, monitor(), 1.0)
+    );
+  }
+
+  #[test]
+  fn top_center_is_top() {
+    assert!(OverlayPosition::TopCenter.is_top());
+  }
+
+  #[test]
+  fn top_center_is_not_left() {
+    assert!(!OverlayPosition::TopCenter.is_left());
   }
 }

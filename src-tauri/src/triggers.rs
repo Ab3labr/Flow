@@ -367,6 +367,15 @@ pub use imp::start;
 /// Double-tap window in ms (design value, docs/FEATURES.md).
 pub const ALT_TAP_WINDOW_MS: u64 = 350;
 
+/// Pure toggle decision used by the double-Alt handler.
+/// Returns `None` during an in-flight transition to avoid conflicting morphs.
+pub fn double_alt_action(logical_open: bool, phase: crate::window_mode::UiPhase) -> Option<&'static str> {
+  match phase {
+    crate::window_mode::UiPhase::Expanding | crate::window_mode::UiPhase::Collapsing => None,
+    _ => Some(if logical_open { "close-request" } else { "open-request" }),
+  }
+}
+
 #[cfg(target_os = "windows")]
 mod alt_hook {
   use super::{emit_close_request, AltTapTracker, KeyEvent, ALT_TAP_WINDOW_MS};
@@ -409,6 +418,38 @@ mod alt_hook {
     vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU
   }
 
+  static DOUBLE_ALT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+  fn handle_double_alt(app: tauri::AppHandle, seq: u64) {
+    if !crate::settings::alt_alt() {
+      log::info!("[double-alt#{seq}] ignored (altAlt off)");
+      return;
+    }
+    let state = app.state::<AppState>();
+    let open = state.is_open();
+    let mode = state.mode();
+    let phase = state.phase();
+    let ui_ready = state.is_ui_ready();
+    let Some(action) = super::double_alt_action(open, phase) else {
+      log::info!(
+        "[double-alt#{seq}] ignored during transition logical_open={open} mode={mode:?} phase={phase:?} ui_ready={ui_ready}"
+      );
+      return;
+    };
+    log::info!(
+      "[double-alt#{seq}] gesture complete logical_open={open} mode={mode:?} phase={phase:?} ui_ready={ui_ready} -> {action}"
+    );
+    if open {
+      emit_close_request(&app, "alt");
+    } else {
+      crate::window_mode::emit_open_request(
+        &app,
+        serde_json::json!({ "source": "alt", "pinned": true, "seq": seq }),
+      );
+    }
+    log::info!("[double-alt#{seq}] dispatch complete action={action}");
+  }
+
   /// `WH_KEYBOARD_LL` callback. Every event is passed on untouched; only the
   /// tracker state is touched here.
   unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -423,19 +464,23 @@ mod alt_hook {
         let up = message == WM_KEYUP || message == WM_SYSKEYUP;
         if down || up {
           let alt = is_alt(info.vkCode);
-          if alt {
+          if alt && crate::music::debug_enabled() {
             log::info!(
-              "alt {} (vk 0x{:X})",
+              "[alt] {} vk=0x{:X} scan=0x{:X} flags={:?}",
               if down { "down" } else { "up" },
-              info.vkCode
+              info.vkCode,
+              info.scanCode,
+              info.flags
             );
           }
 
           // Escape closes an open panel even when the webview has no focus.
           if down && info.vkCode == VK_ESCAPE {
             if let Some(app) = current_app() {
-              if app.state::<AppState>().is_open() {
-                emit_close_request(&app, "esc");
+              let open = app.state::<AppState>().is_open();
+              if open {
+                // Emit off the hook callback to keep WH_KEYBOARD_LL fast.
+                std::thread::spawn(move || emit_close_request(&app, "esc"));
               } else {
                 log::debug!("escape ignored (panel closed)");
               }
@@ -459,39 +504,22 @@ mod alt_hook {
               })
             };
             if let Some(app) = fire {
-              // Live setting: no restart needed when the toggle changes.
-              if !crate::settings::alt_alt() {
-                log::debug!("double alt ignored (altAlt off)");
-              } else {
-                // Rust decides: open when closed, close when open.
-                let state = app.state::<AppState>();
-                let open = state.is_open();
-                log::info!(
-                  "double alt: panel_open={open}, emitting {}",
-                  if open {
-                    "close-request (alt)"
-                  } else {
-                    "open-request (pinned)"
-                  }
-                );
-                if crate::music::debug_enabled() {
-                  log::info!(
-                    "[trigger] double alt decision: logical_open={open} mode={:?} phase={:?} ui_ready={} -> {}",
-                    state.mode(),
-                    state.phase(),
-                    state.is_ui_ready(),
-                    if open { "close-request" } else { "open-request" }
-                  );
-                }
-                if open {
-                  emit_close_request(&app, "alt");
-                } else {
-                  crate::window_mode::emit_open_request(
-                    &app,
-                    serde_json::json!({ "source": "alt", "pinned": true }),
-                  );
+              // Consume the gesture immediately so the hook callback stays fast
+              // and a rapid third tap cannot leave the tracker half-armed.
+              {
+                let mut guard = lock_state();
+                if let Some(state) = guard.as_mut() {
+                  state.tracker.reset();
                 }
               }
+              let seq = DOUBLE_ALT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+              if crate::music::debug_enabled() {
+                log::info!("[double-alt#{seq}] gesture fired (dispatching off hook)");
+              }
+              // IMPORTANT: never emit tauri events / spawn watchdog work inside
+              // the WH_KEYBOARD_LL callback. Slow callbacks cause Windows to
+              // silently remove the hook, which breaks subsequent toggles.
+              std::thread::spawn(move || handle_double_alt(app, seq));
             }
           }
         }
@@ -898,6 +926,25 @@ mod tests {
   }
 
   #[test]
+  fn repeated_double_tap_toggles_after_external_reset() {
+    let base = Instant::now();
+    let mut tracker = AltTapTracker::new(WINDOW);
+    // First toggle: open.
+    assert!(!tap(&mut tracker, base, 0));
+    assert!(tap(&mut tracker, base, 100));
+    // Hook resets on fire.
+    tracker.reset();
+    // Second toggle: close.
+    assert!(!tap(&mut tracker, base, 500));
+    assert!(tap(&mut tracker, base, 600));
+    // Hook resets on fire.
+    tracker.reset();
+    // Third toggle: open again.
+    assert!(!tap(&mut tracker, base, 1000));
+    assert!(tap(&mut tracker, base, 1100));
+  }
+
+  #[test]
   fn reset_clears_a_held_alt() {
     let base = Instant::now();
     let mut tracker = AltTapTracker::new(WINDOW);
@@ -908,5 +955,42 @@ mod tests {
     // ...and a fresh double tap still fires.
     assert!(!tap(&mut tracker, base, 100));
     assert!(tap(&mut tracker, base, 200));
+  }
+
+  #[test]
+  fn ten_consecutive_double_taps_toggle_after_reset() {
+    let base = Instant::now();
+    let mut tracker = AltTapTracker::new(WINDOW);
+    let mut t = 0u64;
+    for i in 0..10 {
+      assert!(!tap(&mut tracker, base, t), "first tap of gesture {i}");
+      assert!(tap(&mut tracker, base, t + 120), "second tap of gesture {i}");
+      tracker.reset(); // mirrors hook fire/reset between gestures
+      t += 700;
+    }
+  }
+
+  #[test]
+  fn double_alt_action_toggles_only_when_stable() {
+    use crate::window_mode::UiPhase;
+    assert_eq!(super::double_alt_action(false, UiPhase::Stable), Some("open-request"));
+    assert_eq!(super::double_alt_action(true, UiPhase::Stable), Some("close-request"));
+    assert_eq!(super::double_alt_action(true, UiPhase::Expanding), None);
+    assert_eq!(super::double_alt_action(false, UiPhase::Expanding), None);
+    assert_eq!(super::double_alt_action(true, UiPhase::Collapsing), None);
+    assert_eq!(super::double_alt_action(false, UiPhase::Collapsing), None);
+  }
+
+  #[test]
+  fn missed_alt_up_then_reset_recovers() {
+    let base = Instant::now();
+    let mut tracker = AltTapTracker::new(WINDOW);
+    // Missed up leaves Alt logically held.
+    assert!(!tracker.on_event(KeyEvent::AltDown, at(base, 0)));
+    // Simulate state-change reset (panel opened/closed) or fire reset.
+    tracker.reset();
+    // Next clean double tap still works.
+    assert!(!tap(&mut tracker, base, 200));
+    assert!(tap(&mut tracker, base, 320));
   }
 }

@@ -417,3 +417,148 @@ test("mock calendar service exposes the new contract without dropping legacy met
   assert.equal(typeof calendarService.subscribe(() => {}), "function");
   assert.equal(typeof calendarService.subscribeReminder(() => {}), "function");
 });
+
+/** A tiny in-memory stand-in for Rust's local calendar store. */
+function makeStorageHarness() {
+  const stored: CalendarSnapshot["events"] = [];
+  let nextId = 1;
+  let failAdd = false;
+
+  const snap = (): CalendarSnapshot => ({
+    accounts: [],
+    events: stored.map((event) => ({ ...event })),
+    nextEvent: stored.find((event) => event.endsAt > Date.now()) ?? null,
+    storageErrors: [],
+  });
+
+  const draftEvent = (id: string, draft: LocalEventDraft): CalendarSnapshot["events"][number] => ({
+    id,
+    accountId: "local",
+    calendarId: "local",
+    title: draft.title,
+    detail: draft.description ?? "",
+    time: "09:00 - 09:30",
+    startsAt: draft.startMs,
+    endsAt: draft.endMs,
+    allDay: draft.allDay ?? false,
+    timezone: "America/New_York",
+    color: "#ff0000",
+    location: draft.location ?? null,
+    meetingUrl: null,
+    meetingProvider: null,
+    status: "confirmed",
+    live: false,
+    isEditable: true,
+    recurrence: { seriesId: null, recurrenceId: null, isException: false },
+  });
+
+  const invoke: InvokeFn = async <T>(command: string, args?: Record<string, unknown>) => {
+    switch (command) {
+      case "calendar_get_state":
+      case "calendar_refresh":
+        return snap() as T;
+      case "calendar_add_event": {
+        if (failAdd) throw new Error("disk full");
+        const draft = args?.input as LocalEventDraft;
+        stored.push(draftEvent(`event-${nextId++}`, draft));
+        return snap() as T;
+      }
+      case "calendar_update_event": {
+        const id = args?.id as string;
+        const draft = args?.input as LocalEventDraft;
+        const index = stored.findIndex((event) => event.id === id);
+        if (index < 0) throw new Error("missing");
+        stored[index] = draftEvent(id, draft);
+        return snap() as T;
+      }
+      case "calendar_delete_event": {
+        const id = args?.id as string;
+        const index = stored.findIndex((event) => event.id === id);
+        if (index < 0) throw new Error("missing");
+        stored.splice(index, 1);
+        return snap() as T;
+      }
+      default:
+        throw new Error(`Unexpected command: ${command}`);
+    }
+  };
+
+  const makeService = () =>
+    createTauriCalendarService({
+      invoke,
+      listen: async () => () => {},
+      tzId: () => "America/New_York",
+      registerListener: (registration) => registration,
+    });
+
+  return {
+    makeService,
+    setFailAdd(value: boolean) {
+      failAdd = value;
+    },
+  };
+}
+
+test("a created event displays immediately and survives a restart, edit and delete", async () => {
+  const storage = makeStorageHarness();
+  const service = storage.makeService();
+  const seen: CalendarSnapshot[] = [];
+  service.subscribe((value) => seen.push(value));
+
+  const startMs = Date.now() + 7 * 86_400_000;
+  await service.addEvent({
+    title: "Future planning",
+    startMs,
+    endMs: startMs + 30 * 60_000,
+    allDay: false,
+    description: null,
+    location: null,
+  });
+
+  assert.equal(seen.at(-1)?.events[0]?.title, "Future planning");
+  assert.equal(seen.at(-1)?.events[0]?.startsAt, startMs);
+  // A future date is kept exactly; it is not collapsed into today.
+  assert.equal(new Date(seen.at(-1)!.events[0].startsAt).getTime(), startMs);
+
+  // A fresh service over the same storage is the app-reload path.
+  const reloaded = storage.makeService();
+  const afterReload = await reloaded.getState();
+  assert.equal(afterReload.events.length, 1);
+  assert.equal(afterReload.events[0].title, "Future planning");
+
+  await reloaded.updateEvent(afterReload.events[0].id, {
+    title: "Future planning (edited)",
+    startMs,
+    endMs: startMs + 45 * 60_000,
+    allDay: false,
+    description: null,
+    location: null,
+  });
+  const afterEdit = await storage.makeService().getState();
+  assert.equal(afterEdit.events[0].title, "Future planning (edited)");
+  assert.equal(afterEdit.events[0].endsAt, startMs + 45 * 60_000);
+
+  await reloaded.deleteEvent(afterEdit.events[0].id);
+  const afterDelete = await storage.makeService().getState();
+  assert.deepEqual(afterDelete.events, []);
+});
+
+test("a rejected save publishes nothing and never looks successful", async () => {
+  const storage = makeStorageHarness();
+  const service = storage.makeService();
+  const seen: CalendarSnapshot[] = [];
+  service.subscribe((value) => seen.push(value));
+  storage.setFailAdd(true);
+
+  await assert.rejects(
+    service.addEvent({
+      title: "Will fail",
+      startMs: Date.now(),
+      endMs: Date.now() + 60_000,
+    }),
+    /disk full/,
+  );
+
+  assert.deepEqual(seen, []);
+  assert.deepEqual((await storage.makeService().getState()).events, []);
+});

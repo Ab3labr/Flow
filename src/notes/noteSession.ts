@@ -1,6 +1,6 @@
-import { Note, noteService } from "../services";
-import { chooseNoteOnOpen, DEFAULT_NOTES_NEW_AFTER_MINUTES } from "./chooseNoteOnOpen";
-import { isNoteTooLarge, safeNote } from "./noteData";
+import type { Note } from "../services/types.ts";
+import { chooseNoteOnOpen, DEFAULT_NOTES_NEW_AFTER_MINUTES } from "./chooseNoteOnOpen.ts";
+import { isNoteTooLarge, safeNote } from "./noteData.ts";
 
 export type NoteSaveStatus = "saved" | "dirty" | "saving" | "error" | "too-large";
 
@@ -66,7 +66,7 @@ function expired(lastEditedMs: number, newAfterMinutes: number, nowMs: number): 
  * React-free so it can be unit-tested and reused by the Notch shell.
  */
 export function createNoteSession(options: NoteSessionOptions): NoteSession {
-  const service = (options.service ?? noteService) as NoteServiceLike;
+  const service = (options.service ?? {}) as NoteServiceLike;
   const now = options.now ?? Date.now;
   const autosaveMs = options.autosaveMs ?? DEFAULT_AUTOSAVE_MS;
   const listeners = new Set<() => void>();
@@ -250,29 +250,11 @@ export function createNoteSession(options: NoteSessionOptions): NoteSession {
       return;
     }
 
+    // Session-only notes: every fresh app launch starts empty. Content still
+    // survives tab switches/collapse/remount because the session lives above
+    // NotesView for the lifetime of this process.
     opened = true;
-    const lastId =
-      typeof settings.notesLastId === "string" && settings.notesLastId
-        ? settings.notesLastId
-        : null;
-    const lastEditedSetting =
-      typeof settings.notesLastEditedMs === "number" &&
-      Number.isFinite(settings.notesLastEditedMs)
-        ? settings.notesLastEditedMs
-        : 0;
-    const existing = lastId ? await readNote(lastId) : null;
-    // The file mtime is a useful fallback if settings were lost or old.
-    const lastEdited = Math.max(lastEditedSetting, existing?.updatedAt ?? 0);
-    const chosen = chooseNoteOnOpen(
-      now(),
-      lastEdited,
-      lastId,
-      Boolean(existing),
-      newAfter,
-      false,
-    );
-    if (chosen && existing) applyNote(existing);
-    else blank(false);
+    blank(false);
   };
 
   const openForTab = (): Promise<void> => {

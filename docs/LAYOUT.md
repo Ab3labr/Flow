@@ -4,8 +4,10 @@ Reference stage: 1920x1080 (prototype only). All values are CSS pixels;
 in Tauri use logical px (same numbers at 100% scaling).
 
 ## Panel
-- Expanded width: **480 px**. Heights per tab:
-  home 172, timer 190, calendar 230, capture 185, settings 340,
+
+- Expanded width: **480 px** for Timer, Calendar, Capture, Settings and Notes;
+  **540 px** for Home (the two-column Home layout). Heights per tab:
+  home 232, timer 190, calendar 230, capture 185, settings 340,
   notes dynamic **172 → 340**.
 - Collapsed: invisible sliver **120x4** (opacity 0, radius 2), or the single
   compact live bar: height **30**, content-fit width **120–260** (activity
@@ -17,14 +19,15 @@ in Tauri use logical px (same numbers at 100% scaling).
   sliver 2 px. (Top corners square — it hangs from screen top.)
 - Content padding: `px-2.5 pt-2.5` (10 px sides/top); TopBar `h-[26px]`;
   content `mt-1.5` (6 px).
-
 ## Window size recommendation (Tauri)
-Max panel 480x340 + shadow bleed (~40 px) → window ≈ **560x400** logical,
-transparent, centered horizontally on the active monitor, y=0. The `pill`
-window mode follows the compact bar: `(barWidth + 32) x (barHeight + 18)`,
-so it is typically 152–292 x 48; see docs/ARCHITECTURE.md.
 
+Max panel 540x340 + shadow bleed (~40 px) → window ≈ **620x400** logical
+(Home alone is 540x232 → window 620x272), transparent, centered horizontally
+on the active monitor, y=0. The `pill` window mode follows the compact bar:
+`(barWidth + 32) x (barHeight + 18)`, so it is typically 152–292 x 48; see
+docs/ARCHITECTURE.md.
 ## Colors
+
 - Page/stage bg: `#02080d` outer, `#06131b` stage (prototype only).
 - Cards: `bg-[#121212]`, borders `border-[#1f1f1f]` (also `border-white/10`
   on popovers).
@@ -37,8 +40,8 @@ so it is typically 152–292 x 48; see docs/ARCHITECTURE.md.
   ring progress white.
 - Track gradient colors come from data (`Track.colors` triple, 135°).
 - System-ish blues only in fake taskbar (`#57a8ef`) — prototype only.
-
 ## Type
+
 - Font: Inter (Google Fonts `@import` in index.css) with fallback stack
   `ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif`.
 - `color-scheme: dark`; body `overflow:hidden`, `user-select:none`.
@@ -49,14 +52,35 @@ so it is typically 152–292 x 48; see docs/ARCHITECTURE.md.
 - Labels: `font-bold uppercase tracking-[.08em]` or `.04em` white/40.
 - Numerals: `tabular-nums` everywhere times/countdowns appear.
 - Letter-spacing `-.04em` on large numerals.
-
 ## Key component metrics
+
 - TopBar tab button: `h-6 w-6` (24px), icon 15px strokeWidth 1.8;
   active pill inset-0 rounded-full.
-- PressButton: spring whileTap 0.92 (stiffness 600 damping 30).
-- MusicCard: art 48x48 radius 11; glow `-left-5 -top-7` 112x160 blur 60
-  opacity .12; controls row h-22px; play button 26px, skip/lyrics/ellipsis
-  22px; volume popover w-40.
+- PressButton: spring whileTap 0.92 (stiffness 600 damping 30); reduced
+  motion disables press scaling and shortens transitions.
+- MusicCard: art 52x52 radius 12; quiet charcoal fallback without invented
+  artwork; outer padding 8px; glow `-left-5 -top-7` 112x160 blur 60
+  opacity .12; controls row h-28px reserves 28px play/pause space; play button
+  28px, prev/next 24px, lyrics/ellipsis 22px; volume popover w-40. Reduced
+  motion removes press scaling, artwork/transport scaling and `y` movement;
+  equalizer and keyframe animations are replaced with resting states; opacity
+  fades remain shortened; layout animation is disabled.
+- Home: content **180px** tall (232 − 10 top − 26 TopBar − 6 gap − 10 bottom
+  inset), two columns `gap-2` (8 px); left column flex (≈318 px at 540),
+  mini-box fixed **194** wide. The 10 px bottom inset is shared with every
+  other tab (`PANEL_CHROME = 52`), so the cards never touch the shell edge.
+  Mini-box: radius 16, `px-2.5 pt-1 pb-1`, segmented tab row h-30 + 4 mb →
+  card body **138px**. Header:
+  1 px tab gaps, 30 px inactive targets, active icon + full label,
+  compact active horizontal padding; active destinations keep roving focus.
+  - Calendar: month heading 12 px + 4, weekday row 12 px + 4, six date rows
+    sharing the remaining 106 px (~17.7 px each). Fixed six rows; today is a
+    16 px circle.
+  - Events: heading row 20 + count line 16 + event card 52, distributed by
+    `justify-between` across the 138 px body.
+  - Weather: location/temperature block 36 + hourly strip 30 +
+    attribution 12, distributed across 138 px; 48 px halftone glyph top-right.
+  - Battery: status + 28 px percentage + 6 px charge bar, spread across 138 px.
 - Progress track: h-1 (hover h-1.5, 150 ms), thumb dot 10px.
 - Timer: content **148px** tall (190 − 10 top − 26 TopBar − 6 gap), rows
   gap 10; time 44px; chips 28px h, gap 6, 11px text, px 2.5; progress line
@@ -86,13 +110,13 @@ so it is typically 152–292 x 48; see docs/ARCHITECTURE.md.
   9 px `white/40`; NET down/up 11 px; FPS uses integer rounded readings;
   show/hide: 160 ms opacity + 4 px slide + 0.985 scale. Existing groups and
   slim form factor unchanged; canvas widened 620→680 only to fit optional FPS.
-
 ## Spacing rhythm
+
 - Panel padding 10px; section gaps mt-1.5 (6px), mt-2 (8px), mt-2.5 (10px),
   mt-3 (12px); card inner padding mostly p-2.5 (10px) or px-3 pt-2.5.
 - Popovers offset `bottom-7/8` above their buttons.
-
 ## Prototype-only chrome (delete for real app)
+
 - 1920x1080 stage scale wrapper, Unsplash bg + gradient overlays, fake
   taskbar h-48px bottom with Start/Search/system tray icons, fake clock
   "2:42 PM / 11/4/2026".

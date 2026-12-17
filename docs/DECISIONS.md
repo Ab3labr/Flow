@@ -297,3 +297,11 @@ Phase 5
 
 Phase 8
 - tauri-plugin-autostart: launch at startup
+- `ureq` ^3.6 with `native-tls` (Windows-target-only dependency): the Weather
+  mini-box is the first feature that must reach an HTTPS API, and Tauri has no
+  HTTP bridge that keeps the request out of the webview. `ureq` is a small
+  blocking client; `native-tls` validates certificates through the OS store, so
+  the existing CSP can keep blocking every `connect` source. Used only by
+  `src-tauri/src/weather.rs`, behind an `HttpGet` trait and gated by the live
+  `weatherEnabled` + saved-location settings; no other module gains network
+  access.

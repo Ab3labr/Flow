@@ -12,6 +12,7 @@ import {
   type PrivacyState,
   type TimerSnapshot,
   type Track,
+  type WeatherSnapshot,
 } from "./types.ts";
 
 const tracks: Track[] = [
@@ -23,6 +24,7 @@ const tracks: Track[] = [
     duration: 242,
     colors: ["#ff9a5a", "#d04a7d", "#553087"],
     isMusicApp: true,
+    isBrowser: false,
     albumTitle: null,
   },
   {
@@ -33,6 +35,7 @@ const tracks: Track[] = [
     duration: 213,
     colors: ["#df506f", "#7347a4", "#232c6b"],
     isMusicApp: true,
+    isBrowser: false,
     albumTitle: null,
   },
   {
@@ -43,6 +46,7 @@ const tracks: Track[] = [
     duration: 268,
     colors: ["#4ac0b9", "#286e9e", "#3d285f"],
     isMusicApp: true,
+    isBrowser: false,
     albumTitle: null,
   },
 ];
@@ -412,89 +416,48 @@ export const captureService = {
   getModes: () => ["Snip", "Record"] as const,
 };
 
-const NOTES_KEY = "notch-notes";
-
-function makeMockNoteId(): string {
-  const c = globalThis.crypto as Crypto | undefined;
-  if (c && typeof c.randomUUID === "function") return c.randomUUID();
-  return `note-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
-
-/**
- * localStorage is user-editable and may contain old or corrupt JSON. Never let
- * a malformed entry reach `.sort`, `.find` or `.filter` (a non-array previously
- * threw before NotesView could render).
- */
-function normaliseStoredNotes(value: unknown): Note[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((item): Note[] => {
-    if (!item || typeof item !== "object") return [];
-    const row = item as Partial<Note> & { modifiedMs?: unknown };
-    const updatedAt =
-      typeof row.updatedAt === "number" && Number.isFinite(row.updatedAt)
-        ? row.updatedAt
-        : typeof row.modifiedMs === "number" && Number.isFinite(row.modifiedMs)
-          ? row.modifiedMs
-          : Date.now();
-    return [
-      {
-        id: typeof row.id === "string" && row.id ? row.id : makeMockNoteId(),
-        title: typeof row.title === "string" ? row.title : "",
-        body: typeof row.body === "string" ? row.body : "",
-        updatedAt,
-      },
-    ];
-  });
-}
-
-function readNotes(): Note[] {
-  try {
-    return normaliseStoredNotes(JSON.parse(localStorage.getItem(NOTES_KEY) || "[]"));
-  } catch {
-    return [];
-  }
-}
-
-function writeNotes(notes: Note[]) {
-  localStorage.setItem(NOTES_KEY, JSON.stringify(notes));
-}
+// Notes are session-only in-memory (fresh empty store on every app launch).
+let sessionNotes: Note[] = [];
+let mockNoteSeq = 0;
+const nextMockNoteId = () => `session-note-${++mockNoteSeq}-${Date.now()}`;
 
 export const noteService = {
-  list: () => readNotes().sort((a, b) => b.updatedAt - a.updatedAt),
-  get: (id: string) => readNotes().find((note) => note.id === id),
+  list: () => [...sessionNotes].sort((a, b) => b.updatedAt - a.updatedAt),
+  get: (id: string) => sessionNotes.find((note) => note.id === id),
   create: () => {
-    const note: Note = {
-      id: makeMockNoteId(),
-      title: "",
-      body: "",
-      updatedAt: Date.now(),
-    };
-    writeNotes([note, ...readNotes()]);
+    const note: Note = { id: nextMockNoteId(), title: "", body: "", updatedAt: Date.now() };
+    sessionNotes = [note, ...sessionNotes];
     return note;
   },
   save: async (id: string | null, title: string, body: string) => {
-    // If both title and body are empty, don't create a file (return null id)
     if (!title.trim() && !body.trim()) {
       return { id: null, modifiedMs: Date.now() };
     }
+    const existing = id ? sessionNotes.find((note) => note.id === id) : null;
+    if (existing) {
+      existing.title = title.trim();
+      existing.body = body;
+      existing.updatedAt = Date.now();
+      return { id: existing.id, modifiedMs: existing.updatedAt };
+    }
     const note: Note = {
-      id: id || crypto.randomUUID(),
+      id: id || nextMockNoteId(),
       title: title.trim(),
-      // Preserve blank lines and trailing whitespace exactly: the editor's
-      // multiline body is the note's content, not a value to be tidied.
       body,
       updatedAt: Date.now(),
     };
-    writeNotes([note, ...readNotes()]);
+    sessionNotes = [note, ...sessionNotes.filter((entry) => entry.id !== note.id)];
     return { id: note.id, modifiedMs: note.updatedAt };
   },
   remove: (id: string) => {
-    writeNotes(readNotes().filter((note) => note.id !== id));
+    sessionNotes = sessionNotes.filter((note) => note.id !== id);
   },
-  /** Browser prototype: no shell integration. */
-  reveal: (_id: string) => undefined,
+  delete: (id: string) => {
+    sessionNotes = sessionNotes.filter((note) => note.id !== id);
+  },
+  // Session-only: no persistent notes folder is exposed.
   openFolder: () => undefined,
-  folderPath: () => "Documents/Float Notes",
+  folderPath: () => "",
 };
 
 const MOCK_SETTINGS_KEY = "float-mock-notch-settings";
@@ -519,4 +482,37 @@ export const settingsService = {
 /** No power events in the browser prototype. */
 export const powerService = {
   subscribe: async (_handler: (state: PowerState) => void): Promise<() => void> => () => {},
+  snapshot: async (): Promise<PowerState | null> => null,
+};
+
+/** Demo weather for the browser prototype; never contacts a network. */
+const mockWeatherLocation = {
+  name: "Berlin",
+  latitude: 52.52,
+  longitude: 13.41,
+  timezone: "Europe/Berlin",
+  country: "Germany",
+  admin1: "Land Berlin",
+};
+
+export const weatherService = {
+  search: async (query: string) =>
+    query.trim() ? [{ ...mockWeatherLocation, name: query.trim() }] : [],
+  get: async (): Promise<WeatherSnapshot> => ({
+    locationName: mockWeatherLocation.name,
+    temperature: 4.4,
+    apparentTemperature: 2.1,
+    weatherCode: 3,
+    summary: "Overcast",
+    isDay: true,
+    hourly: [
+      { time: "2026-12-10T15:00", temperature: 4.1, weatherCode: 3, summary: "Overcast", isDay: true, precipitationProbability: 20 },
+      { time: "2026-12-10T16:00", temperature: 3.9, weatherCode: 61, summary: "Light rain", isDay: true, precipitationProbability: 55 },
+      { time: "2026-12-10T17:00", temperature: 3.5, weatherCode: 61, summary: "Light rain", isDay: false, precipitationProbability: 60 },
+      { time: "2026-12-10T18:00", temperature: 3.2, weatherCode: 71, summary: "Light snow", isDay: false, precipitationProbability: 70 },
+    ],
+    fetchedAtMs: Date.now(),
+    attribution: "Weather data by Open-Meteo",
+  }),
+  openAttribution: async (): Promise<void> => undefined,
 };

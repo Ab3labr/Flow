@@ -1,4 +1,9 @@
-import type { CalendarEventView, CalendarRuntimeError, MeetingProvider } from "./types.ts";
+import type {
+  CalendarEventView,
+  CalendarRuntimeError,
+  CalendarSnapshot,
+  MeetingProvider,
+} from "./types.ts";
 
 type ClockParts = {
   clock: string;
@@ -102,6 +107,14 @@ export function storageErrorCopy(error: CalendarRuntimeError): string {
   return `Calendar error: ${error.code} (${error.fileName})`;
 }
 
+/** The first file-scoped storage error, or null when the snapshot is healthy. */
+export function calendarSnapshotError(
+  snapshot: Pick<CalendarSnapshot, "storageErrors"> | null,
+): string | null {
+  const first = snapshot?.storageErrors[0];
+  return first ? storageErrorCopy(first) : null;
+}
+
 /** Filters by the user's local calendar day without reordering snapshot events. */
 export function eventsForToday(
   events: CalendarEventView[],
@@ -110,4 +123,57 @@ export function eventsForToday(
 ): CalendarEventView[] {
   const today = dateKey(now, timeZone);
   return events.filter((event) => dateKey(event.startsAt, timeZone) === today);
+}
+
+/** UTC midnight ordinal for a local calendar day, so DST never shifts the diff. */
+function dayOrdinal(value: Date | number, timeZone?: string): number {
+  const [year, month, day] = dateKey(value, timeZone).split("-").map(Number);
+  return Date.UTC(year, month - 1, day);
+}
+
+/**
+ * Events that have not ended yet, in chronological order. This is the Home
+ * Events period: everything from now onward, not just today.
+ */
+export function upcomingEvents(
+  events: CalendarEventView[],
+  now: Date | number = Date.now(),
+): CalendarEventView[] {
+  const nowMs = asDate(now).getTime();
+  return events
+    .filter((event) => event.endsAt > nowMs)
+    .sort(
+      (left, right) =>
+        left.startsAt - right.startsAt ||
+        Number(right.allDay) - Number(left.allDay) ||
+        left.title.localeCompare(right.title),
+    );
+}
+
+/** True when both instants fall on the same local calendar day. */
+export function sameLocalDay(
+  left: Date | number,
+  right: Date | number,
+  timeZone?: string,
+): boolean {
+  return dayOrdinal(left, timeZone) === dayOrdinal(right, timeZone);
+}
+
+/**
+ * Short heading for the next event: TODAY, TOMORROW, or the design date label
+ * (`WED, 11 DEC`) so a future event never masquerades as today's.
+ */
+export function eventDateHeading(
+  event: Pick<CalendarEventView, "startsAt"> | null,
+  now: Date | number = Date.now(),
+  timeZone?: string,
+): string {
+  const target = event ? event.startsAt : now;
+  const days = Math.round(
+    (dayOrdinal(target, timeZone) - dayOrdinal(now, timeZone)) / 86_400_000,
+  );
+  if (days === 0) return "TODAY";
+  if (days === 1) return "TOMORROW";
+  if (days === -1) return "YESTERDAY";
+  return formatEventDate(target, timeZone);
 }

@@ -1,5 +1,5 @@
 import { Plus } from "lucide-react";
-import { motion } from "motion/react";
+import { motion, useReducedMotion } from "motion/react";
 import {
   formatEventDate,
   formatEventTime,
@@ -21,11 +21,12 @@ export function JoinButton({
   compact?: boolean;
   onClick?: () => void;
 }) {
+  const reducedMotion = Boolean(useReducedMotion());
   const mark = meetingMark(provider) ?? "";
   const providerLabel = formatMeetingProvider(provider);
   return (
     <motion.button
-      whileTap={{ scale: 0.9, filter: "brightness(0.85)" }}
+      whileTap={reducedMotion ? undefined : { scale: 0.9, filter: "brightness(0.85)" }}
       aria-label={providerLabel ? `Join ${providerLabel}` : "Join meeting"}
       onClick={(event) => {
         event.stopPropagation();
@@ -38,8 +39,16 @@ export function JoinButton({
       {live && (
         <motion.span
           className="absolute inset-0 rounded-full bg-[#30d158]"
-          animate={{ opacity: [0.12, 0.3, 0.12], scale: [1, 1.08, 1] }}
-          transition={{ duration: 3.8, repeat: Infinity, ease: "easeInOut" }}
+          animate={
+            reducedMotion
+              ? { opacity: 0.12, scale: 1 }
+              : { opacity: [0.12, 0.3, 0.12], scale: [1, 1.08, 1] }
+          }
+          transition={
+            reducedMotion
+              ? { duration: 0.12 }
+              : { duration: 3.8, repeat: Infinity, ease: "easeInOut" }
+          }
         />
       )}
       {mark && (
@@ -91,7 +100,10 @@ export function EventCard({
               <p className="max-w-[54px] truncate text-[11px] font-medium text-white">
                 {event.title}
               </p>
-              <p className="min-w-0 flex-1 truncate text-[11px] text-white/45" title={formatEventTime(event)}>
+              <p
+                className="min-w-0 flex-1 truncate text-[11px] text-white/45"
+                title={formatEventTime(event)}
+              >
                 {event.live ? "Live · " : ""}
                 {event.detail}
               </p>

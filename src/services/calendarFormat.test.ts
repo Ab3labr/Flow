@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  calendarSnapshotError,
+  eventDateHeading,
   eventsForToday,
   formatEventDate,
   formatEventTime,
   formatMeetingProvider,
   hasJoinableMeeting,
   meetingMark,
+  sameLocalDay,
   storageErrorCopy,
+  upcomingEvents,
 } from "./calendarFormat.ts";
 import type { CalendarEventView } from "./types.ts";
 
@@ -86,6 +90,24 @@ test("storage errors show only the code and file name", () => {
   assert.equal(copy.includes("secret.txt"), false);
 });
 
+test("snapshot storage errors surface as a safe mini-box message", () => {
+  assert.equal(calendarSnapshotError(null), null);
+  assert.equal(calendarSnapshotError({ storageErrors: [] }), null);
+  assert.equal(
+    calendarSnapshotError({
+      storageErrors: [
+        {
+          code: "local_storage_corrupt",
+          message: "never rendered",
+          fileName: "local.json",
+          quarantineFileName: null,
+        },
+      ],
+    }),
+    "Calendar error: local_storage_corrupt (local.json)",
+  );
+});
+
 test("eventsForToday keeps local-day events in snapshot order", () => {
   const now = utc("2026-11-04T12:00:00Z");
   const events = [
@@ -99,4 +121,60 @@ test("eventsForToday keeps local-day events in snapshot order", () => {
     eventsForToday(events, now, "UTC").map((item) => item.id),
     ["morning", "evening"],
   );
+});
+
+test("upcomingEvents keeps today's later events and every future event in order", () => {
+  const now = utc("2026-11-04T12:00:00Z");
+  const events = [
+    event("next-week", utc("2026-11-11T09:00:00Z")),
+    event("tomorrow", utc("2026-11-05T09:00:00Z")),
+    event("later-today", utc("2026-11-04T18:00:00Z")),
+    event("already-ended", utc("2026-11-04T08:00:00Z")),
+    event("ongoing", utc("2026-11-04T11:30:00Z"), utc("2026-11-04T12:30:00Z")),
+  ];
+
+  assert.deepEqual(
+    upcomingEvents(events, now).map((item) => item.id),
+    ["ongoing", "later-today", "tomorrow", "next-week"],
+  );
+});
+
+test("upcomingEvents sorts all-day events before timed events on the same day", () => {
+  const now = utc("2026-11-04T00:00:00Z");
+  const allDay = event("all-day", utc("2026-11-04T00:00:00Z"), utc("2026-11-05T00:00:00Z"));
+  allDay.allDay = true;
+  const timed = event("timed", utc("2026-11-04T09:00:00Z"));
+  assert.deepEqual(
+    upcomingEvents([timed, allDay], now).map((item) => item.id),
+    ["all-day", "timed"],
+  );
+});
+
+test("the Events heading names a future event's date instead of today", () => {
+  const now = utc("2026-11-04T12:00:00Z");
+  assert.equal(eventDateHeading(null, now, "UTC"), "TODAY");
+  assert.equal(eventDateHeading({ startsAt: utc("2026-11-04T18:00:00Z") }, now, "UTC"), "TODAY");
+  assert.equal(eventDateHeading({ startsAt: utc("2026-11-05T09:00:00Z") }, now, "UTC"), "TOMORROW");
+  assert.equal(
+    eventDateHeading({ startsAt: utc("2026-11-11T09:00:00Z") }, now, "UTC"),
+    "WED, 11 NOV",
+  );
+  assert.equal(
+    eventDateHeading({ startsAt: utc("2026-11-11T09:00:00Z") }, now, "UTC"),
+    formatEventDate(utc("2026-11-11T09:00:00Z"), "UTC"),
+  );
+});
+
+test("day boundaries follow the supplied timezone", () => {
+  const now = utc("2026-11-04T23:30:00Z");
+  const laterTonight = { startsAt: utc("2026-11-05T10:00:00Z") };
+  // 23:30 UTC is already 00:30 on 5 Nov in Berlin.
+  assert.equal(sameLocalDay(now, laterTonight.startsAt, "Europe/Berlin"), true);
+  assert.equal(eventDateHeading(laterTonight, now, "Europe/Berlin"), "TODAY");
+  assert.equal(eventDateHeading(laterTonight, now, "UTC"), "TOMORROW");
+  // 02:00 UTC on 5 Nov is still 4 Nov in Los Angeles.
+  const west = { startsAt: utc("2026-11-05T02:00:00Z") };
+  assert.equal(sameLocalDay(now, west.startsAt, "America/Los_Angeles"), true);
+  assert.equal(eventDateHeading(west, now, "America/Los_Angeles"), "TODAY");
+  assert.equal(eventDateHeading(west, now, "UTC"), "TOMORROW");
 });

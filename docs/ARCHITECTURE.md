@@ -123,12 +123,17 @@ State-driven geometry + input (Rust owns, frontend reports via the
 - **pill:** `(bar width + 32) x (bar height + 18)` logical, centered on the top
   edge, input accepted. The single compact live bar is 120-260 x 30 (or the
   activity's `maxWidth`); the window mode keeps its historical `pill` name.
-- **open:** 560 x (panel height + 40) logical, input accepted.
+- **open:** `panel width + 80` x `(panel height + 40)` logical, input accepted
+  (620x(panel+40) for Home's 540-wide panel, 560x(panel+40) otherwise).
 - **phase:** `stable` applies the real mode normally. `expanding` grows to the
   target geometry before Motion runs. `collapsing` holds the source geometry
-  until Motion settles, then the frontend sends the final stable plan. Both
-  transitional phases set `set_ignore_cursor_events(true)` so the temporary
-  larger window cannot capture clicks. Missing phases are treated as `stable`.
+  until Motion settles, then the frontend sends the final stable plan.
+  Open-to-open morphs (Home -> Timer, Home -> Calendar) keep the union of both
+  endpoints (max width, max height) so the React shell never outgrows the
+  native window mid-animation. Transitions to/from a compact or idle surface
+  keep `set_ignore_cursor_events(true)` on the temporary window; open-to-open
+  morphs stay interactive so a tab click is not mistaken for an outside click.
+  Missing phases are treated as `stable`.
 - **logical_open:** the target panel state, separate from the physical `mode`
   held during a collapse. Triggers (double-Alt, Esc, outside click) read this,
   so a quick gesture right after closing reopens instead of closing again.
@@ -136,11 +141,14 @@ State-driven geometry + input (Rust owns, frontend reports via the
 
 Every mode is horizontally centered, y=0, on the monitor under the cursor,
 computed in physical px with that monitor's `scale_factor`. Rust drops repeated
-applies with identical geometry/phase/input state; the frontend also dedupes
-commands. The full panel and compact bar are overlapping layers of one
-container, so there is no intermediate idle sliver between them. Startup mode
-is idle. Rust still owns `panel-state` for future pill sources; today the
-frontend owns transient TTLs.
+applies with identical geometry/phase/input state; it also compares the plan's
+rect against the previous apply and calls `set_size`/`set_position`/input
+visibility only for the parts that actually changed. A morph's settling plan
+therefore only flips the phase instead of resizing (and re-centering) WebView2
+a second time. The frontend also dedupes commands. The full panel and compact
+bar are overlapping layers of one container, so there is no intermediate idle
+sliver between them. Startup mode is idle. Rust still owns `panel-state` for
+future pill sources; today the frontend owns transient TTLs.
 
 Startup handshake: every Tauri listener registers through
 `services/listenerRegistry.ts`; once all of them settle the frontend calls the
@@ -235,7 +243,9 @@ flicker guard: further AC flips are held and the final reading wins with one
 corrected event. Percent-only changes emit `transition: "none"` immediately
 and never move the AC guard. A charging-bit-only change is not part of the
 signal, so it never emits; no battery or unknown AC resets the baseline
-silently. `FLOAT_DEBUG=1` logs a timestamp/delta for change detection and
+silently. `power_snapshot` returns the same payload once (`transition: "none"`)
+so the Home battery card has a first reading while startup stays silent.
+`FLOAT_DEBUG=1` logs a timestamp/delta for change detection and
 emission (and sets `window.FLOAT_DEBUG` so the webview logs its own stages).
 
 ### Performance Bar (Phases B–E)
@@ -271,6 +281,22 @@ Windows-only Float self-watchdog handles hard shutdown. No admin/injection/
 hook/driver/service/network; `Performance Log Users` permission can be granted
 by an admin (`docs/FPS_SETUP.md`); missing permission/provider/frames leaves
 FPS unavailable without affecting other metrics.
+
+### Weather (opt-in, Phase 8)
+`src-tauri/src/weather.rs` owns the whole provider. `HttpGet` is a one-method
+trait (`NetHttpGet` = Windows-only `ureq` with an 8 s global timeout and
+native-tls) so parsing, gating and caching are unit-tested with a mock and no
+live request. The Rust commands `weather_search`, `weather_snapshot(force)` and
+`weather_open_attribution` read the live `weatherEnabled` + `weatherLocation`
+settings and refuse the call before any I/O when Weather is off or no city is
+saved; the frontend cannot bypass that gate. Geocoding runs only for an explicit
+search; the forecast request carries the saved coordinates and `timezone=auto`.
+Responses are parsed into `WeatherSnapshot`/`WeatherHour` with WMO-code copy,
+missing values kept as `None`, and one in-memory snapshot cached for 60 min
+(manual refresh forces a new request). Only `src/components/home/MiniWeatherBox`
+renders it; the Notch fetches once on enable/location change and at most hourly,
+never while the card is off. Location is never inferred: the person types a city
+and picks a geocoding result, and that choice is stored in `NotchSettings`.
 
 ### Persistence
 `%APPDATA%\Float\settings.json` via `app.path().app_config_dir()`:

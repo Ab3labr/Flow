@@ -1,4 +1,4 @@
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { CalendarDays, Camera, Home, NotebookPen, Settings, Timer } from "lucide-react";
 
 export type TabId = "home" | "timer" | "calendar" | "notes" | "capture" | "settings";
@@ -16,10 +16,13 @@ export function PressButton({
   className = "",
   ...props
 }: React.ButtonHTMLAttributes<HTMLButtonElement>) {
+  const reducedMotion = Boolean(useReducedMotion());
   return (
     <motion.button
-      whileTap={{ scale: 0.92 }}
-      transition={{ type: "spring", stiffness: 600, damping: 30 }}
+      whileTap={reducedMotion ? undefined : { scale: 0.92 }}
+      transition={
+        reducedMotion ? { duration: 0.12 } : { type: "spring", stiffness: 600, damping: 30 }
+      }
       className={className}
       {...(props as object)}
     >

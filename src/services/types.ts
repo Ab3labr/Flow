@@ -14,6 +14,8 @@ export type Track = {
   capturedAtMs?: number;
   /** Compact-bar gate from Rust; the full panel still shows any media. */
   isMusicApp: boolean;
+  /** SMTC source is a browser; compact bar needs the browser-media setting. */
+  isBrowser: boolean;
   albumTitle: string | null;
 };
 
@@ -278,7 +280,7 @@ export type Note = {
   updatedAt: number;
 };
 
-export type OverlayPosition = "topLeft" | "topRight" | "bottomLeft" | "bottomRight";
+export type OverlayPosition = "topLeft" | "topRight" | "topCenter" | "bottomLeft" | "bottomRight";
 
 export type FpsStatus =
   | "disabled" | "unavailable" | "starting" | "running"
@@ -306,6 +308,47 @@ export type PerformanceSnapshot = {
   metrics: PerformanceMetrics | null;
 };
 
+export type HomeMiniBoxId = "calendar" | "events" | "weather" | "battery";
+
+/** A place the person explicitly selected from the Open-Meteo geocoder. */
+export type WeatherLocation = {
+  name: string;
+  latitude: number;
+  longitude: number;
+  timezone: string;
+  country: string | null;
+  admin1: string | null;
+};
+
+/** One hourly forecast entry, already mapped to a readable summary in Rust. */
+export type WeatherHour = {
+  time: string;
+  temperature: number | null;
+  weatherCode: number | null;
+  summary: string;
+  isDay: boolean;
+  precipitationProbability: number | null;
+};
+
+/** Rust `WeatherSnapshot`; attribution is always the Open-Meteo credit. */
+export type WeatherSnapshot = {
+  locationName: string;
+  temperature: number | null;
+  apparentTemperature: number | null;
+  weatherCode: number | null;
+  summary: string;
+  isDay: boolean;
+  hourly: WeatherHour[];
+  fetchedAtMs: number;
+  attribution: string;
+};
+
+export type WeatherService = {
+  search(query: string): Promise<WeatherLocation[]>;
+  get(force?: boolean): Promise<WeatherSnapshot>;
+  openAttribution(): Promise<void>;
+};
+
 export type NotchSettings = {
   topEdge: boolean;
   altAlt: boolean;
@@ -319,6 +362,8 @@ export type NotchSettings = {
   compactRecording: boolean;
   compactCharging: boolean;
   compactPrivacy: boolean;
+  /** Show browser-owned SMTC sessions (e.g. YouTube) in the compact bar. */
+  compactBrowserMedia: boolean;
   shortcut: string;
   hotkeysEnabled: boolean;
   hotkeyNotes: string;
@@ -335,6 +380,12 @@ export type NotchSettings = {
   performanceCreativeDetection: boolean;
   performanceFps: boolean;
   performancePosition: OverlayPosition;
+  /** Default Home mini-box on startup. */
+  homeMiniBox?: HomeMiniBoxId;
+  /** Opt-in Open-Meteo weather; off for every existing install. */
+  weatherEnabled: boolean;
+  /** Place chosen from geocoding search; null until the person picks one. */
+  weatherLocation: WeatherLocation | null;
 };
 
 export const DEFAULT_NOTCH_SETTINGS: NotchSettings = {
@@ -350,6 +401,7 @@ export const DEFAULT_NOTCH_SETTINGS: NotchSettings = {
   compactRecording: true,
   compactCharging: true,
   compactPrivacy: true,
+  compactBrowserMedia: false,
   shortcut: "Alt Alt",
   hotkeysEnabled: true,
   hotkeyNotes: "Alt+N",
@@ -363,4 +415,7 @@ export const DEFAULT_NOTCH_SETTINGS: NotchSettings = {
   performanceCreativeDetection: false,
   performanceFps: false,
   performancePosition: "topRight",
+  homeMiniBox: "calendar",
+  weatherEnabled: false,
+  weatherLocation: null,
 };

@@ -2,19 +2,18 @@
 
 Read this first if you're a new agent. Goal: turn the Figma Make prototype
 into a real Windows app (Tauri 2 + Rust) without changing the design.
-
 ## Status legend
+
 not started / in progress / done / blocked
-
 ## Phase checklist
-
 ### Phase 0 — Understand & document
+
 - [x] Read codebase, write FEATURES/LAYOUT/ARCHITECTURE/PROGRESS + gap analysis
 - [x] `git init` + initial commit (prototype + docs)
 - [x] Update AGENTS.md for real project
 - [x] Owner decisions recorded in docs/DECISIONS.md (8 questions resolved)
-
 ### Phase 1 — Tauri shell
+
 - [x] `src-tauri/` scaffold (Cargo.toml, tauri.conf.json, build.rs,
       capabilities, icons, main.rs/lib.rs)
 - [x] Window: frameless/transparent/always-on-top/skip-taskbar, ~560x400
@@ -25,8 +24,8 @@ not started / in progress / done / blocked
 - [x] SettingsView wired to real settingsService
 - [x] Inter bundled locally (@fontsource-variable/inter), no remote font import
 - [x] `cargo check` + `pnpm tauri build` smoke test
-
 ### Phase 2 — Triggers
+
 - [x] Rust cursor poll ~60 Hz: `in_hot_zone` in physical px (240x4 × monitor
       scale), 180 ms dwell, mouse-button + fullscreen suppression (shell
       classes excluded), emits `open-request {source:"hover"}` only while the
@@ -42,8 +41,8 @@ not started / in progress / done / blocked
       restart), suppression-reason logging ≤1/s, `settingsVersion` migration
 - [x] Rust-owned panel state: double-Alt open/close decision, Esc close,
       outside-click close while pinned (`close-request`), tracker reset
-
 ### Phase 3 — Music (SMTC)
+
 - [x] Now playing snapshot + events (session/props/playback/timeline)
 - [x] Art → data URL keyed by title+artist+album, retried every 1 s for 15 s
       while playing; >400 KB downscaled to ≤256 px JPEG; 8x8 canvas glow;
@@ -59,8 +58,8 @@ not started / in progress / done / blocked
 - [x] Source label map
 - [ ] System volume (IAudioEndpointVolume) — dropped from the UI
 - [x] Idle home state when no session
-
 ### Phase 3D — Compact live bar
+
 - [x] Reusable `src/live` system: `LiveActivity` slots, priority picker
       (recording 100 / privacy 97 / charging 95 / timer done 90 / meeting 80 /
       timer 60 / music 10), external store with register/update/remove, one
@@ -93,8 +92,8 @@ not started / in progress / done / blocked
       icon (red at ≤20%), "Charging"/"Charged"/"Battery", trailing percentage;
       percent updates refresh a visible slot without extending the TTL and never
       open the bar on their own; `compactCharging` applies live
-
 ### Phase 3D-5B — Full notch ↔ compact bar transition
+
 - [x] One visual container: panel and bar are overlapping layers in the same
       motion.div; no `mode="wait"` blank frame and no idle sliver between them
 - [x] Pure transition planner holds the source geometry while collapsing and
@@ -107,8 +106,8 @@ not started / in progress / done / blocked
 - [x] Follow-up fixes: center the compact bar inside the morphing container so
       it does not slide during a width change; keep Rust's logical `open` state
       tied to the target surface so a quick double-Alt during a collapse reopens
-
 ### Phase 4 — Timer (Rust-authoritative)
+
 - [x] Pure end-timestamp state machine (`Idle`/`Running`/`Paused`/`Done`, Unix
       ms) with fake-clock tests; backwards clock cannot extend it
 - [x] Commands `timer_get/set/start/pause/resume/reset/adjust/restart`; each
@@ -136,8 +135,8 @@ not started / in progress / done / blocked
       with "Timer sound" toggle (shared Toggle), applies live.
 - [x] Tests: running adds activity, pausing removes it, done removes it and
       raises transient, `compactTimer` off removes activity.
-
 ### Phase 5 — Notes (markdown files)
+
 - [x] Pure functions: `parse_note`, `serialize_note`, `slugify`, `file_name`
   - CRLF→LF, BOM strip, title extraction, body with one leading blank line removed
   - Forbidden char removal, whitespace collapse, dot trimming, 50-char cap, empty→"Untitled"
@@ -156,8 +155,8 @@ not started / in progress / done / blocked
 - [x] `trash` crate dependency added with justification in docs/DECISIONS.md
 - [x] `settingsService` integration for `notesFolder` setting
 - [x] All `cargo test` (112 passing), `cargo check` clean, `pnpm build` succeeds
-
 ### Phase 6 — Calendar
+
 - [ ] Local calendar CRUD (`calendar.json` or SQLite)
 - [ ] ICS subscribe (15 min refresh, per-calendar color/visibility)
 - [ ] Google OAuth PKCE + keyring (needs user client ID)
@@ -166,8 +165,8 @@ not started / in progress / done / blocked
 - [ ] Meeting-link detect (incl. Webex) + Join opens URL
 - [ ] 5-min reminder → toast + compact bar Join
 - [ ] All design states: none/events/empty/error+reconnect
-
 #### Phase 6A — calendar core (Rust/command layer, no UI wiring)
+
 - [x] Canonical provider-independent model and persisted metadata/runtime
       split (`CalendarAccountMeta` with `calendar_names`, `StoredCalendarEvent`,
       `CalendarEventView`, `CalendarSnapshot.storage_errors`)
@@ -177,8 +176,8 @@ not started / in progress / done / blocked
       selection, restart reload
 - [x] Reminder evaluation tests
 - [x] Tauri calendar commands + Phase 6A acceptance pass
-
 #### Phase 6B — local calendar UI (Task 4B)
+
 - [x] React reads the canonical Rust snapshot through `calendarReadService` and
       `useCalendarEvents()`; mock mode projects the existing demo fixtures into
       the same contract, with no second real-mode store
@@ -192,14 +191,14 @@ not started / in progress / done / blocked
       follow Rust-derived data while keeping the approved layout and copy
 - [x] Verification: full test suite, TypeScript check, production build, diff
       check, and independent review findings resolved
-
 ### Phase 7 — Capture
+
 - [ ] Snip via `ms-screenclip:` URI
 - [ ] Record via windows-capture (ffmpeg fallback) → MP4 in
       `Videos\Float Recordings`; recording compact activity w/ elapsed
 - [ ] `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` on our window
-
 ### Phase 8 — Polish & release
+
 - [ ] Launch at startup (autostart plugin honoring settings.launch)
 - [ ] Hide-in-fullscreen trigger suppression verified
 - [ ] Idle CPU <1%, no memory growth
@@ -209,8 +208,8 @@ not started / in progress / done / blocked
 - [ ] docs/DECISIONS.md dep justifications (keep updated every phase)
 - [x] Privacy rules written into AGENTS.md (PRIVACY), docs/DECISIONS.md and
       docs/PRIVACY.md; code audited against them (2026-11-22)
-
 ### Performance Bar (Phase B)
+
 - [x] Persisted settings: `performanceBar` master switch (off), independent
       `performanceGameDetection` / `performanceCreativeDetection` (off) and
       `performancePosition` (top-right default); live via `settings_set`
@@ -242,8 +241,8 @@ not started / in progress / done / blocked
       cores, hidden with the overlay loaded 0.94% / 0.06%, 411 MB with the
       overlay closed versus ~493 MB loaded (about +82 MB for the second
       webview). Collector CPU is included only while visible.
-
 ### Performance Bar (Phase C)
+
 - [x] **Memory re-measurement (dev build, float.exe + WebView2 tree, 16
       logical cores, 3×10 s samples, medians):** feature off ~497 MB; visible
       ~560 MB; hidden with webview loaded ~559 MB; hidden after idle close
@@ -327,9 +326,8 @@ not started / in progress / done / blocked
       + production build `pnpm tauri build --no-bundle`; two pre-existing
       `src/notes.rs` dead-code warnings only. No new dependencies. No commit/
       push. No unrelated changes. No FPS.
-
-
 ### Performance Bar (Phase D — FPS for games)
+
 - [x] **Provider selected:** bundled unmodified **Intel PresentMon Console
       Application 2.6.1 x64** (`PresentMon-2.6.1-x64.exe`, official GitHub
       v2.6.1 release, SHA-256
@@ -417,8 +415,8 @@ not started / in progress / done / blocked
       warning; no new warnings from FPS. Real hard + graceful shutdown;
       process/session checks; settings restored; test processes + temporary
       helpers removed.
-
 ### Performance Bar (Phase E — Final hardening & acceptance)
+
 - [x] **FPS setup docs correction:** `docs/FPS_SETUP.md` retains Windows
       Pro/Enterprise `compmgmt.msc` → **System Tools → Local Users and Groups
       → Groups → Performance Log Users**, and adds **Windows Home / no Local
@@ -520,8 +518,8 @@ not started / in progress / done / blocked
 - [x] **Verification (fresh Phase E):** `cargo test --locked`, `cargo check
       --locked`, `pnpm test`, `pnpm exec tsc --noEmit`, `pnpm build`,
       `git diff --check`; actual NSIS packaging; results in final report.
-
 ### Performance Bar Final Acceptance Retest
+
 - [x] **Final installed NSIS FPS test:** rebuilt final `Float_0.1.0_x64-setup.exe`;
       silent install + launch outside repo; installed PresentMon + MIT +
       attribution verified. Real JC3 installed test **NOT TESTED** because
@@ -574,8 +572,8 @@ not started / in progress / done / blocked
       337 passed**, **Frontend 114 passed**, typecheck/build/diff clean;
       only two pre-existing `src/notes.rs` warnings + harmless
       `PLUGIN_TIMINGS`. Final installed test uses final NSIS artifact.
-
 ## Privacy audit (2026-11-22)
+
 - [x] `docs/PRIVACY.md`: principles, data inventory (settings.json, notes,
       logs, webview/localStorage, planned calendar cache + Credential Manager),
       network inventory with every `reqwest`/`fetch(`/`XMLHttpRequest`/
@@ -599,8 +597,8 @@ not started / in progress / done / blocked
       `src/components/NotesView.tsx` was missing the `)}` that closes
       `{listOpen && (` and had one extra `</div>`; both restored to the `HEAD`
       structure. No design, copy or animation content changed.
-
 ## Notes tab crash + view isolation (2026-11-22)
+
 - [x] Added `src/components/ErrorBoundary.tsx`: reusable class boundary with a
       small centered panel-styled fallback ("Something went wrong in {Tab}"),
       "Try again" (remounts children via a key) and, for Notes, "Open notes
@@ -636,8 +634,8 @@ not started / in progress / done / blocked
       loader): no notes, sync throw + rejected promise, note with missing
       fields, plus an ErrorBoundary fallback test. `pnpm test` ✓ 34 passing;
       `pnpm exec tsc --noEmit` ✓ 0 errors; `pnpm build` ✓.
-
 ## Notes session persistence + findability (2026-11-24)
+
 - [x] Moved the editing state out of `NotesView` into a React-free session
       store (`src/notes/noteSession.ts`) created once in `Notch`
       (`useNoteSession`). Id, title, body, dirty flag, caret, scroll and the
@@ -672,8 +670,8 @@ not started / in progress / done / blocked
       only), `cargo test` ✓ 130 passing.
 - [x] The Phase 5 file store that session pointers were prepared for now
       landed; see "Notes file store completion (2026-11-24)" below.
-
 ## Native tab-switch stability (2026-11-24)
+
 - [x] Fixed a native-window interaction race where an open-to-open panel
       height morph temporarily made Float click-through. Tab switches now
       remain interactive throughout the resize, while transitions to compact
@@ -683,8 +681,8 @@ not started / in progress / done / blocked
       panel, preventing a hover-opened panel from disappearing while the user
       is switching features. Added a Rust regression test for the native
       input policy.
-
 ## Notes editor viewport stability (2026-11-24)
+
 - [x] Fixed recursive Notes height measurement: the body measures its
       **natural** content height (it collapses `flexGrow` as well as `height`,
       because the textarea is a flex-grown item whose box survives
@@ -699,8 +697,8 @@ not started / in progress / done / blocked
       230 px tall showing 780 px of content with a working `scrollTop`; a
       one-line note = card back to 120 px; `\\n\\n` survives a paste; no
       console errors.
-
 ## Test/dev-server watcher root cause (2026-11-24)
+
 - [x] `pnpm test` hung past 60 s with `transport invoke timed out` in Vite's
       SSR module runner, and the first NotesView test alone took ~50 s.
       Cause: every Vite instance watched `src-tauri/target` — 19,932 files /
@@ -712,8 +710,8 @@ not started / in progress / done / blocked
       `pnpm exec tsc --noEmit` clean, `pnpm build` clean. The dev server also
       restarts cleanly with the new ignore list, so HMR no longer freezes
       after a cargo build.
-
 ## Notes file store completion (2026-11-24)
+
 - [x] Replaced the Phase 5 stubs for `notes_list`, `notes_get`, `notes_save`,
       `notes_create` and `notes_delete` with a real local markdown file store.
       Commands now return camelCase objects matching the TypeScript contract
@@ -739,8 +737,8 @@ not started / in progress / done / blocked
 - [ ] Pre-existing limitation, unchanged by this task: there is still no
       `notify` folder watcher, so edits made to note files outside Float are
       picked up on the next Notes open/list rather than pushed live.
-
 ## Notes crash re-check (2026-11-24)
+
 - [x] Re-verified the existing `ErrorBoundary` wraps every tab (`Home`, `Timer`,
       `Calendar`, `Notes`, `Capture`, `Settings`), keeps the Notes panel at the
       172 px minimum in its fallback, logs only the error message + component
@@ -758,8 +756,8 @@ not started / in progress / done / blocked
       escape the view.
 - [x] Verification: `pnpm test` ✓ 43 passing, `pnpm exec tsc --noEmit` ✓,
       `pnpm build` ✓.
-
 ## Global shortcuts (Phase 2 follow-up, 2026-11-22)
+
 - [x] Added `src-tauri/src/hotkeys.rs`: pure `Alt+N` / `Alt+C` / `Alt+Z`
       parser (modifier required, canonical duplicate keys), `MOD_NOREPEAT`
       registration, cross-platform status model, defensive duplicate check,
@@ -803,8 +801,8 @@ not started / in progress / done / blocked
 - [x] Verification: `cargo test` ✓ 117 passed, `cargo check` ✓ (existing
       `notes.rs` stub warnings only), `pnpm exec tsc --noEmit` ✓ 0 errors,
       `pnpm test` ✓ 38 passed, `pnpm build` ✓.
-
 ## Mic/camera usage indicator (Phase 5 follow-up, 2026-11-23)
+
 - [x] Added `src-tauri/src/privacy_indicator.rs`: read-only HKCU
       CapabilityAccessManager polling every 1 s for both `microphone` and
       `webcam`; desktop apps under `NonPackaged` (exe path `#`-escaped) and
@@ -845,10 +843,10 @@ not started / in progress / done / blocked
       records. This PC is 26H2 26300, but no mic/camera use was triggered
       during diagnosis (privacy guarantee), so the OS behaviour was verified
       from external reports and current registry shape, not reproduced live.
-
 ## How to run
 
 Prototype (browser, fake data):
+
 ```
 pnpm install
 pnpm dev          # vite dev server (Figma Make port env may apply)
@@ -856,6 +854,7 @@ VITE_USE_MOCK=1 pnpm dev   # explicit mock mode
 ```
 
 Real app:
+
 ```
 pnpm install
 pnpm tauri dev    # builds Rust + vite, opens Float window
@@ -863,30 +862,33 @@ pnpm tauri build  # release bundle (NSIS installer on Windows)
 ```
 
 Rust only:
+
 ```
 cd src-tauri && cargo check && cargo test
 ```
-
 ## Environment notes
+
 - Repo was NOT git-initialized at start; `git init` done in Phase 0.
 - Toolchain pinned by `.mise.toml`: node 22, pnpm 10.34.3. Check
   `node -v`, `pnpm -v`, `cargo --version` before building.
 - Machine is Windows — `cargo build` targets Windows natively; still keep
   Win32 code behind `#[cfg(windows)]` per spec.
-
 ## Known issues / blockers
+
 - (none yet — update as phases land)
 
 ## Phase 0 summary
+
 Prototype fully read: 14 source files, all fake data via
 `src/services/mockServices.ts`. Docs written: FEATURES, LAYOUT,
 ARCHITECTURE, GAP_ANALYSIS. Key decisions recorded in ARCHITECTURE
 (window geometry model, service-layer target, event names).
 Repo initialized; Phase 0 committed. Owner decisions resolved 8 open questions
 via docs/DECISIONS.md. Tauri 2 deps installed (@tauri-apps/api, @tauri-apps/cli).
-
 ## Phase 1 summary
+
 Tauri 2 shell scaffolded:
+
 - Window configured: frameless, transparent, always-on-top, skip-taskbar, 560x400, decorations=false
 - Single instance enforced via Windows mutex (com.float.app.windows)
 - Settings file creation/load/save implemented (atomic temp+rename), stores NotchSettings, notesFolder, calendarAccounts, timerCustomTimes
@@ -928,8 +930,6 @@ The Timer tab now talks to the Rust engine and was rebuilt as a single focus.
 Verification: `cargo test` 96 passing, `cargo check` clean, `tsc --noEmit`
 clean, `pnpm build` succeeds, `pnpm test` 30 passing.
 
-## Last session (Phase 4B - timer UI + real wiring)
-
 The Timer tab now talks to the Rust engine and was rebuilt as a single focus.
 
 - `tauriServices.ts` gained the real `timerService`: `get`/`subscribe` over
@@ -962,7 +962,6 @@ The Timer tab now talks to the Rust engine and was rebuilt as a single focus.
 
 Verification: `cargo test` 96 passing, `cargo check` clean, `tsc --noEmit`
 clean, `pnpm build` succeeds, `pnpm test` 30 passing.
-
 ## Last session (Phase 4A - real timer engine)
 
 Rust now owns the focus timer; the frontend keeps its UI unchanged and will be
@@ -1001,7 +1000,6 @@ Verification: `cargo test` 96 passing (10 new fake-clock tests: exact-once
 done, pause/resume rebasing, adjust in all three mutable states, sub-second
 clamping, max-duration clamp, backwards-clock behaviour, reset/restart, preset
 rule, toast formatting), `cargo check` clean, `pnpm build` succeeds.
-
 ## Last session (startup handshake, logical-open fix, open watchdog)
 
 Reported bug: hover / double-Alt were detected by Rust (log lines present) but
@@ -1017,6 +1015,7 @@ was still loading its listeners were lost (field log: `open-request` at
 worked).
 
 Fixes:
+
 - `set_ui_mode` argument name corrected to `logicalOpen` via the pure
   `uiModeArgs(plan)` helper (`windowTransition.ts`), tested.
 - Startup handshake: the frontend registers every Tauri listener through
@@ -1056,8 +1055,8 @@ webview taking ~33 s to load Vite modules.
 
 Verification: `cargo test` (85 passing), `cargo check`, `pnpm build`,
 `pnpm test` (30 passing), `pnpm exec tsc --noEmit`.
-
 ## Last session (Phase 3D-5B — unified notch/bar transition)
+
 Root cause: the frontend changed `uiMode` and Rust resized the window to the
 *target* geometry immediately, while Motion was still animating the container
 from the *source* geometry. `AnimatePresence mode="wait"` then unmounted the old
@@ -1091,7 +1090,6 @@ target surface; triggers use that while geometry/visibility still use `mode`.
 Verification: `pnpm build`, `pnpm test` (16 passing), `pnpm exec tsc --noEmit`,
 `cargo check`, and `cargo test` (81 passing) all succeed. No activity priorities
 or business rules changed.
-
 ## Last session (power indicator latency + percent-pop fixes)
 
 Two reported bugs: the charging bar appeared 2–4 s late after plug/unplug, and
@@ -1119,8 +1117,8 @@ received, activity registered, bar visible — and the last stage flags >150 ms.
 
 Verification: `cargo test` (82 passing), `cargo check`, `pnpm build`, `pnpm test`
 and `pnpm exec tsc --noEmit` all pass.
-
 ## Last session (Phase 3D-4 — charging indicator)
+
 `src-tauri/src/power.rs` polls `GetSystemPowerStatus` on a dedicated 2 s thread
 using the `Win32_System_Power` windows-crate feature (no new dependency). The
 Win32 read is behind `#[cfg(windows)]`; a no-op `start` keeps non-Windows builds
@@ -1144,8 +1142,8 @@ variant to support this without a custom renderer.
 
 Verification: `cargo test` (80 passing), `cargo check`, `pnpm build`, and
 `pnpm exec tsc --noEmit` all pass. `DECISIONS.md` records the feature/justification.
-
 ## Last session (Phase 3D-3 — one compact live bar)
+
 The compact bar is now the only collapsed live surface. `LiveActivity` has
 `mode` (persistent/transient), `ttlMs`, `hover` (expand/actions/none),
 `actions`, `expandTab`, `maxWidth` and an optional `render` override. The
@@ -1175,8 +1173,8 @@ apply live and all default to true in both TypeScript and Rust
 Verification: `pnpm build`, `pnpm test` (7 passing), `pnpm exec tsc --noEmit`,
 `cargo check`, and `cargo test` (69 passing) all succeed. Cargo prints only an
 environment warning about garbage-collecting an old incremental directory.
-
 ## Last session (dedicated music-app compact bar)
+
 `media-state` now carries `isMusicApp` and `albumTitle`. `isMusicApp` is true
 for session class 0 (Spotify, Apple Music/iTunes, YouTube Music, Amazon Music,
 Tidal, Deezer); a browser qualifies only when SMTC reports a non-empty album,
@@ -1185,8 +1183,8 @@ decision logs its album title and result. The compact bar registers only for
 those sessions while they play; the 3 s paused hold and the full music card
 are unchanged. Pure classifier tests cover Spotify, Apple Music, Edge with and
 without an album, and VLC.
-
 ## Last session (album art type sniffing)
+
 SMTC `ContentType()` is not trusted for album art any more. The thumbnail's
 leading bytes decide the format: PNG `89 50 4E 47`, JPEG `FF D8 FF`, GIF
 `GIF8`, BMP `BM`, WebP `RIFF…WEBP`. Native PNG/JPEG bytes are embedded with
@@ -1202,8 +1200,8 @@ logs the MIME and data-URL length through the existing `plugin:log|log` command
 (the `log:default` capability was added) and shows the gradient/AudioLines
 placeholder. A new art URL clears the failure. Pure helpers (`sniff_art_format`,
 `reencode_png`, `art_data_url`) are unit-tested.
-
 ## Last session (Phase 3D — compact live bar)
+
 Phase 3D adds a reusable activity system in `src/live`: typed activity slots,
 a priority picker, an external register/update/remove store, and one
 `CompactBar` that renders any activity. Music was the first registered slot
@@ -1221,8 +1219,8 @@ the bar when `hideInFullscreen` is on. Rust pill mode now takes the real bar
 size: `(barWidth + 32) x (barHeight + 18)` logical, centered, input accepted;
 idle stays hidden and click-through. `compactBar` defaults true in Rust and
 TypeScript and is exposed as the master "Show compact bar" toggle in Settings.
-
 ## Last session (Phase 3C part 2 — late album art, skip icons, transport-only real card)
+
 Art is now cached by title + artist + album. A missing cover is never final:
 while the chosen session is Playing, the poll thread retries once per second for
 15 s after each track change, re-calling `TryGetMediaPropertiesAsync` because
@@ -1237,8 +1235,8 @@ The music card uses lucide `SkipBack`/`SkipForward` (17 px, `fill-current`,
 strokeWidth 1.2) for previous/next; `Rewind` is gone. Real mode keeps only the
 centered previous/play-pause/next row — lyrics, volume, the `...` menu and
 Output device remain mock-only, and no Rust volume code was added.
-
 ## Last session (Phase 3C part 1 — session priority, clock, single-target controls)
+
 Session choice is now a pure `choose_candidate()` over `SessionInfo` +
 `SessionHistory` (unit-tested): each AUMID is classified (case-insensitive
 substring) as music (Spotify, Apple Music/iTunes, YouTube Music, Amazon Music,
@@ -1264,8 +1262,8 @@ Controls: the poll thread stores the chosen
 `TryChangePlaybackPositionAsync` on that object and never re-find a session by
 AUMID or fall back to `GetCurrentSession()`, so exactly one app is affected.
 Every command logs the app ID and its bool result. No media-key simulation.
-
 ## Last session (Phase 3B — accurate position, stable session, working controls)
+
 Position: `TimelineProperties.Position()` is only the value at
 `LastUpdatedTime()`, so it now advances by `(now - lastUpdated) * PlaybackRate`
 while `Playing` (rate defaults to 1.0 when null/error). Zero or future
@@ -1296,8 +1294,8 @@ Frontend: play/pause updates immediately then follows the next `media-state`;
 previous/next call the commands; the scrubber (only when duration is known)
 moves the bar while dragging and sends `media_seek` on pointer/key release. The
 dropped position is used optimistically for interpolation until the next event.
-
 ## Last session (Phase 3A — real now playing)
+
 Done: `src-tauri/src/music.rs` polls Windows SMTC on one dedicated
 `float-media` thread (`RoInitialize(RO_INIT_MULTITHREADED)`, 500 ms). It picks
 the first `Playing` session from `GetSessions()`, else `GetCurrentSession()`.
@@ -1328,11 +1326,12 @@ the progress row when `durationMs` is null, and hides the not-yet-wired
 transport/volume controls in real mode.
 
 Half-done / follow-ups (superseded by Phase 3B):
+
 - Transport (play/pause/skip/seek) and seek resync landed in Phase 3B; system
   volume was dropped from the UI in Phase 3C.2.
 - Base64 is hand-written to avoid a one-use dependency.
-
 ## Last session (Rust-owned panel open state + three close paths)
+
 Done: `window_mode::AppState` (managed with `app.manage`) now holds
 `panel_open`, `panel_pinned` and the panel height + physical screen rect
 (480 logical wide, centered on the monitor, height = the reported
@@ -1354,14 +1353,15 @@ focuses on keyboard open (best effort — Esc does not need focus). The
 `toggle-request` listener/decision was removed. `AppState` panel rect has tests
 at 100/125/150% and offset monitors.
 Half-done / follow-ups:
+
 - Close decisions keep `panel_open` true until the frontend reports `idle`
   (~250 ms after the close animation), so a rapid second double-Alt during the
   animation closes again instead of reopening.
 - Outside-click close is pinned-only by design; the settings view opened from
   the tray is pinned, hover settings is not.
 - Alt-menu suppression (inject unassigned VK) is still not implemented.
-
 ## Last session (live settings & unmistakable toggles)
+
 Done: `settingsVersion` (current 2) on `AppSettings` (`#[serde(default)]` → 0
 when missing). `settings::init` runs once in setup after the file exists:
 `load_or_default` (missing/corrupt → all defaults), then
@@ -1390,14 +1390,15 @@ native button, and a `focus-visible` ring. `Notch.tsx` saves through
 failure reverts to the previous object and logs (a sequence counter ignores
 stale failures). The old `[settings]` auto-save effect is gone.
 Half-done / follow-ups:
+
 - Optimistic save has no visible error toast; failures only appear in the
   console (the toggle snaps back).
 - `settingsVersion` is not typed on the TypeScript `AppSettings`; it is
   preserved by the spread in `tauriServices` and forced by Rust anyway.
 - Fullscreen heuristic and Alt-menu suppression are unchanged from the
   previous sessions.
-
 ## Last session (settings toggles & defaults)
+
 Done: one shared `Toggle` in `SettingsView` drives the track, the knob and
 `aria-checked` from the same `value` boolean. ON = white track + black knob at
 x 19; OFF = `#303030` track + `#9a9a9a` knob at x 3. Size (36x20, knob 14),
@@ -1411,11 +1412,12 @@ a unit test). Frontend and Rust use the same names (`topEdge`, `altAlt`,
 `hideInFullscreen`, `launchAtStartup`, `shortcut`); `settingsService` passes the
 notch object straight through in both directions.
 Half-done / follow-ups:
+
 - Existing settings.json files keep their saved values; the new defaults only
   apply to missing fields and fresh installs.
 - "Launch at startup" still only persists — the autostart plugin is Phase 8.
-
 ## Last session (hot-zone rewrite)
+
 Done: the top-edge trigger is now physical-px only. `in_hot_zone(cx, cy, mon_x,
 mon_y, mon_w, scale)` computes the 240x4 design zone × the monitor's scale
 factor (1.0/1.25/1.5 covered on 1920 and 2560 wide monitors, second monitor
@@ -1434,6 +1436,7 @@ Frontend: the JS 1 px hot-zone strip returns early in Tauri; `open-request`
 payloads are source-aware — `hover` opens unpinned (400 ms leave-close still
 applies), tray opens stay pinned.
 Half-done / follow-ups:
+
 - The 1 s diagnostics are at debug level while the global filter is Info, so
   they only appear after raising the level (fire/suppression lines are Info).
 - `topEdge` / `hideInFullscreen` are still read once at thread start.
@@ -1441,8 +1444,8 @@ Half-done / follow-ups:
   rect exactly; verify borderless games and DPI changes on the PC (Phase 8).
 - `is_closed` trusts the last `set_ui_mode` call; if the frontend never
   reports (e.g. crashed webview) hover stays suppressed until it does.
-
 ## Last session (double-Alt hook)
+
 Done: double-Alt moved into Rust. `AltTapTracker` (std only, pure) handles
 AltDown/AltUp/OtherDown with a 350 ms window, ignores auto-repeat, and is
 unit-tested (7 cases: in-window fire, 500 ms apart, Alt+Tab, key between taps,
@@ -1458,6 +1461,7 @@ Frontend: the JS double-Alt sequence is disabled when `isTauriApp` (kept for the
 browser prototype); `toggle-request` opens pinned + focused (focus 80 ms after
 `set_ui_mode` shows the window) or closes when already open.
 Half-done / follow-ups:
+
 - No Alt-menu suppression yet (by design: test this first). Double-Alt may
   still flash/focus the window menu; suppression injects an unassigned VK
   (never F24) per DECISIONS.md.
@@ -1465,16 +1469,16 @@ Half-done / follow-ups:
   settings-changed hook exists.
 - Custom shortcuts (non "Alt Alt") still come from the JS handler and only work
   while the panel has focus.
-
 ## Last session (settings naming)
+
 Done: TypeScript and Rust now share the same names and defaults —
 `hideInFullscreen` and `launchAtStartup` everywhere, defaults topEdge/altAlt/
 hideInFullscreen true and launchAtStartup false. The mapping layer is gone;
 `settingsService` passes the notch object straight to `settings_set`.
 Settings tab changes still save to `settings.json` and load on startup. Demo
 rows stay mock-only; lyrics and "Output device" stay hidden in the real app.
-
 ## Last session (font + service split)
+
 Done: Tauri renders only `Notch` on a fully transparent page (no wallpaper,
 taskbar or 1920x1080 stage scaling); a plain browser keeps the fake desktop.
 Inter is bundled via `@fontsource-variable/inter`, the Google Fonts import is
@@ -1482,12 +1486,13 @@ gone, and the Tauri CSP is `font-src 'self'`. Services split into `types.ts`,
 `mockServices.ts`, `tauriServices.ts` (settings only) and `index.ts`;
 `VITE_USE_MOCK=1` forces mock and a plain browser defaults to mock.
 Half-done / follow-ups:
+
 - Media/calendar/timer/notes still have mock implementations only; real ones
   land with their phases.
 - `tauriServices.ts` is statically imported (so bundled) in mock mode too;
   only its calls are gated by `VITE_USE_MOCK`.
-
 ## Last session (settings persistence)
+
 Done: `settingsService` backed by `settings_get`/`settings_set` (mock via
 `VITE_USE_MOCK=1` or plain browser dev, persisted to localStorage). Notch
 loads settings on mount and saves after every change; toggles and the
@@ -1495,10 +1500,11 @@ shortcut survive a restart. `notesFolder`, `calendarAccounts` and
 `timerCustomTimes` are preserved on save. Demo toggles, the lyrics button and
 the "Output device" row render only in mock mode.
 Half-done / follow-ups:
+
 - "Launch at startup" is persisted but the autostart plugin is still Phase 8.
 - Calendar accounts/notes folder in the UI are not yet driven by settings.
-
 ## Last session (window model)
+
 Done: `set_ui_mode(mode, panel_height)` command — idle (hidden +
 click-through, 120x4 collapsed size), pill 200x90, open 560 x panel+40;
 centered at y=0 on the monitor under the cursor, DPI-correct (tests at
@@ -1508,35 +1514,38 @@ tab/notes-height changes and delays idle by 250 ms after close.
 app renders only `Notch` on a transparent body (fake desktop stays in the
 browser prototype).
 Half-done / follow-ups:
+
 - Tray/shortcut opens do not set focus, only `pinned`; needs a source-aware
   `open-request` payload.
 - The JS hover hot zone in `Notch` is inert while the window is hidden; the
   Rust hot zone is the real opener.
 - Close delay is 250 ms while the designed close animation runs ~320 ms, so
   the window can hide just before the final animation frames.
-
 ## Last session (tray icon)
+
 Done: `TrayIconBuilder` with "Open Float" / "Settings" / "Quit", icon from
 `app.default_window_icon()`. Open Float emits `open-request` (null payload),
 Settings emits `open-request {tab:"settings"}`, Quit calls `app.exit(0)`.
 Half-done / follow-ups:
+
 - Nothing consumes `open-request` yet, so the panel pin/focus and the
   Settings tab switch still need the frontend listener (Phase 2 item 4).
-
 ## Last session (Phase 2 hot zone)
+
 Done: cursor poll thread (~60 Hz), 240x4 logical-px zone centered on the
 cursor's monitor and scaled by that monitor's DPI, 180 ms dwell, mouse-button
 and fullscreen suppression, emits `open-request`. Pure geometry/dwell/
 suppression logic has 7 `cargo test` cases.
 Half-done / follow-ups:
+
 - Settings (`topEdge`, `hideInFullscreen`) are read once when the thread
   starts; changing them needs an app restart until settings-changed wiring.
 - Fullscreen detection is a window-rect vs monitor-rect heuristic; verify
   borderless/maximized games on a real PC (Phase 8 item).
 - `open-request` has no consumer yet (Phase 2 item 4) and no panel-state
   check, so it can fire while the panel is already open.
-
 ## Log
+
 - Phase 0: docs written, git init, commit. Owner decisions resolved. Tauri deps installed.
 - Phase 1: Tauri shell scaffolded, single-instance mutex, settings persistence, builds successfully.
 - Phase 2: hot-zone cursor poll, dwell, suppression implemented with unit tests.
@@ -1562,3 +1571,10 @@ Half-done / follow-ups:
 - Phase 6A (Task 1): canonical calendar model in `src-tauri/src/calendar/model.rs`, `AppSettings.calendar_accounts` now uses `CalendarAccountMeta` (legacy `status` ignored), `CalendarSnapshot.storage_errors` + `chrono::NaiveDate` all-day dates, matching TypeScript DTOs, metadata/runtime split and `local.json`/`cache.json` recovery contract documented.
 - Phase 6A (Task 2): `CalendarStore` with independent `local.json`/`cache.json` loads, 5 MiB read cap, unique hidden temp + rename atomic writes and quarantine recovery; `LocalAdapter` CRUD with monotonic persisted IDs; `CalendarEngine` snapshot/next-event derivation with deterministic ordering and timezone recomputation; pure meeting URL extraction; in-memory-only 5-minute reminder lifecycle with clock/timezone/reschedule/cancellation invalidation; 41 focused Rust tests.
 - Phase 6B (Task 4B): React calendar UI and compact bar wired to the canonical calendar service; mock read adapter, formatter helpers, read-model hook, event editor, HTTPS-only Join, Rust-driven meeting reminders, and empty/error/all-day state handling; 98 frontend tests pass with clean TypeScript, build, and diff checks.
+- Home redesign (Phase 6 Task 1): Home mini-box now orders Calendar, Events, Weather, Battery with role=tab semantics and no bottom dots; Weather added to the TS/Rust settings contract (off by default, lenient deserialization, startup default only applied once). Events is a real local entry point: Add/edit opens the shared editor (scrollable fixed header/footer), Save/Delete await `calendar_add_event`/`calendar_update_event`/`calendar_delete_event` + republished snapshot, failures keep the editor open with fixed copy, imported events stay read-only, and a Home-initiated save returns Home with a short status. Weather is a Rust-owned opt-in Open-Meteo integration (`weather.rs`, `HttpGet` trait, 8 s timeout, WMO mapping, 60 min in-memory cache, gated search/forecast commands) with an explicit Settings city search, disclosure, card states and visible attribution; CSP unchanged and no inference of location. 153 frontend tests and 367 Rust tests pass.
+- Build verification: fixed an incomplete test-only `LocalEventDraft.allDay` mapping (`draft.allDay ?? false`, matching Rust serde default). Full `pnpm test`, `pnpm exec tsc --noEmit`, `pnpm build`, `cargo test --locked`, `cargo check --locked`, `pnpm tauri dev` startup and `git diff --check` pass; only pre-existing dead-code warnings in `notes.rs`, line-ending notices and test-harness WebSocket port notices remain. No commit or push.
+- Premium Home UI refinement: retained 540x180 Home and 180px mini-box proportions; tightened mini-box horizontal rhythm while keeping every active label complete and all tabs at 30px; verified all four active tabs and six-row calendar have no horizontal or vertical clipping; refined MusicCard artwork/fallback, type hierarchy, spacing, progress/control alignment and transport hit areas; added reduced-motion handling for transport, equalizer, Join, artwork and shared press transitions; retained pure black shell, existing accents and unchanged non-Home/compact/idle surfaces.
+
+## Future (deferred)
+
+- MusicCard dynamic ambient background: derive a restrained, premium gradient from the dominant colors of the current album artwork. Apply it only to the MusicCard background, with subtle blending and low visual intensity. Preserve the existing dark background when artwork is missing, unavailable or extraction fails. Keep the effect local, lightweight and privacy-friendly. (Not implemented; no dependency added; no color extraction in this task.)
