@@ -1,6 +1,16 @@
-# TEST CHECKLIST — Float Notes
+# TEST CHECKLIST — Float Notes (historical)
 
-## Manual Notes Tests (Phase 5B+C)
+> **Superseded / historical.** This checklist was written for the Phase 5B/5C
+> design when Notes used markdown files, a folder watcher, and a
+> `flush-request`/`flush-done` quit handshake. The current active Notes UI is
+> **session-only in memory** (`src/services/tauriServices.ts`): no files are
+> read or written, there is no watcher, no folder path/open-folder control in
+> real mode, and tray Quit calls `app.exit(0)` directly. The `notes_*` Rust
+> file-store commands remain registered but are not invoked by `src/`. Keep
+> this file only as a history of the earlier design; do not use it as a
+> current test plan.
+
+## Manual Notes Tests (historical Phase 5B+C design)
 
 ### Draft Behavior
 - [ ] "New note" creates an in-memory draft with no file path

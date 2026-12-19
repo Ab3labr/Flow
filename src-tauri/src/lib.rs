@@ -319,7 +319,11 @@ pub mod settings {
     Battery,
   }
 
-  fn default_home_mini_box() -> HomeMiniBox {
+  fn default_performance_fps() -> bool {
+  true
+}
+
+fn default_home_mini_box() -> HomeMiniBox {
     HomeMiniBox::Calendar
   }
 
@@ -422,7 +426,7 @@ pub mod settings {
     #[serde(default)]
     pub performance_creative_detection: bool,
     /// Optional FPS for supported foreground games (PresentMon; no elevation).
-    #[serde(default)]
+    #[serde(default = "default_performance_fps")]
     pub performance_fps: bool,
     /// Overlay corner; unknown values fall back to top-right.
     #[serde(default)]
@@ -476,7 +480,7 @@ pub mod settings {
         performance_bar: false,
         performance_game_detection: false,
         performance_creative_detection: false,
-        performance_fps: false,
+        performance_fps: true,
         performance_position: crate::performance::OverlayPosition::TopRight,
         home_mini_box: HomeMiniBox::Calendar,
         weather_enabled: false,

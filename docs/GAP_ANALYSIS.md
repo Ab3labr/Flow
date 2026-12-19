@@ -1,4 +1,16 @@
-# GAP ANALYSIS — fake → real
+# GAP ANALYSIS — fake → real (historical planning record)
+
+> **Superseded / historical.** This file records the original prototype-to-real
+> planning mapping and does not describe current implementation status. Use
+> `docs/FEATURES.md`, `docs/ARCHITECTURE.md`, `docs/PRIVACY.md` and
+> `docs/PROGRESS.md` for as-built facts. Notable differences from what is
+> written below today: Notes in the active UI are **session-only in memory**
+> (the Rust file-store commands exist but are not called by the UI; there is
+> no watcher/flush handshake); real-mode Calendar has **local events + local
+> `.ics` import/remove only** (no OAuth, Google/Microsoft sync or remote ICS
+> subscription); Capture is **mock-only** with inert Snip; "Launch at
+> startup" persists only (no autostart plugin); the production app bundles
+> Inter locally and the CSP blocks remote sources.
 
 For each feature: what the prototype fakes today, and what the real
 implementation needs.

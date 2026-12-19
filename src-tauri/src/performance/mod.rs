@@ -6,6 +6,7 @@
 
 mod detection;
 mod fps;
+mod fps_service;
 mod metrics;
 mod overlay;
 
@@ -107,7 +108,7 @@ fn idle_close_due(
   feature_active && !visible && hidden_for.is_some_and(|elapsed| elapsed >= grace)
 }
 
-fn stop_fps(provider: &mut Option<fps::PresentMonFpsProvider>) {
+fn stop_fps(provider: &mut Option<fps::HybridFpsProvider>) {
   if let Some(mut provider) = provider.take() {
     provider.stop();
   }
@@ -165,7 +166,7 @@ fn run(app: AppHandle) {
   let mut game_bar_paths: HashSet<String> = HashSet::new();
   let mut game_bar_at: Option<Instant> = None;
   let mut hidden_since: Option<Instant> = None;
-  let mut fps_provider: Option<fps::PresentMonFpsProvider> = None;
+  let mut fps_provider: Option<fps::HybridFpsProvider> = None;
 
   loop {
     let config = settings::performance_settings();
@@ -372,12 +373,13 @@ fn run(app: AppHandle) {
       if let Some(exe_name) = fps_target_name {
         let target_matches = fps_provider
           .as_ref()
-          .is_some_and(|provider| provider.target() == exe_name);
+          .is_some_and(|provider| provider.target().eq_ignore_ascii_case(&exe_name));
         if !target_matches {
           stop_fps(&mut fps_provider);
+          let pid = foreground.as_ref().map(|info| info.pid);
           let resource_dir = app.path().resource_dir().ok();
           let provider =
-            fps::PresentMonFpsProvider::start(&exe_name, resource_dir.as_deref());
+            fps::HybridFpsProvider::start(&exe_name, pid, resource_dir.as_deref());
           fps_provider = Some(provider);
         }
       } else {

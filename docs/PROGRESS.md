@@ -2,6 +2,45 @@
 
 Read this first if you're a new agent. Goal: turn the Figma Make prototype
 into a real Windows app (Tauri 2 + Rust) without changing the design.
+
+## Current snapshot (docs audit; source authority)
+
+This file is the internal chronological work log. For as-built behavior use
+`docs/FEATURES.md`, `docs/ARCHITECTURE.md`, `docs/LAYOUT.md` and
+`docs/PRIVACY.md`; this log is not a public guide. The sections below are
+historical entries written at those dates. Where an older entry conflicts
+with current source, the source and those four docs win:
+
+- **Notes:** the active real-mode UI is **session-only in memory**
+  (`src/services/tauriServices.ts` `sessionNotes`; no disk reads/writes, no
+  watcher, no folder path, no flush handshake, tray Quit calls `app.exit(0)`).
+  The `notes.rs` file-store commands remain registered but are not called by
+  `src/`; earlier "file store completion" and Phase 5 checklist entries are
+  backend/history only.
+- **Calendar:** real-mode connection offers local `.ics` import only. There
+  is no OAuth, Google/Microsoft sync or remote ICS subscription. Local events
+  + local `.ics` import/remove and Rust reminders are implemented; the
+  canonical `local.json`/`cache.json` stores exist.
+- **Capture:** mock-only (`snip` inert, Record toggles local state/counter);
+  no real capture backend exists.
+- **Notes folder picker/autostart:** not implemented; `launchAtStartup`
+  persists only.
+- **Home layout:** current constants are panel **500x208**, content **156**,
+  mini-box **176** (`homeLayout.ts`); older 540x232/540x180, 194/180px
+  mini-box and 30px inactive-tab entries are historical/design-pass notes.
+- **FPS defaults:** TS default and Rust `DEFAULT_SETTINGS` JSON seed set
+  `performanceFps: false`, while Rust `NotchSettings::default()` returns
+  `true`; no test asserts the default. See `docs/FEATURES.md` and
+  `docs/FPS_SETUP.md`.
+- **Compact-bar hover expand** (uncommitted work at this audit) and the
+  **uncommitted MusicCard dynamic ambient background** are implemented in
+  source/tests; earlier "deferred/not implemented" log notes are superseded.
+- **Verification at this audit:** last recorded passing runs are 213 frontend
+  tests, 345 Rust tests, `tsc --noEmit`, `pnpm build`, `cargo check --locked`
+  and `git diff --check` (all recorded before this documentation-only pass;
+  tests were not re-run here). Interactive FPS verification inside the
+  running Float app, final installed-bundle real-game FPS, permission
+  revocation and multi-monitor/mixed-DPI tests are **not completed**.
 ## Status legend
 
 not started / in progress / done / blocked
@@ -135,7 +174,7 @@ not started / in progress / done / blocked
       with "Timer sound" toggle (shared Toggle), applies live.
 - [x] Tests: running adds activity, pausing removes it, done removes it and
       raises transient, `compactTimer` off removes activity.
-### Phase 5 — Notes (markdown files)
+### Phase 5 - Notes (markdown files) — historical design; active UI is session-only
 
 - [x] Pure functions: `parse_note`, `serialize_note`, `slugify`, `file_name`
   - CRLF→LF, BOM strip, title extraction, body with one leading blank line removed
@@ -634,7 +673,11 @@ not started / in progress / done / blocked
       loader): no notes, sync throw + rejected promise, note with missing
       fields, plus an ErrorBoundary fallback test. `pnpm test` ✓ 34 passing;
       `pnpm exec tsc --noEmit` ✓ 0 errors; `pnpm build` ✓.
-## Notes session persistence + findability (2026-11-24)
+## Notes session persistence + findability (2026-11-24) — historical design, superseded
+
+> Current behavior note: the active Notes UI is session-only in memory; there
+> are no persisted note pointers/files, no reveal/open-folder path in real
+> mode, and the following describes the earlier file-backed design.
 
 - [x] Moved the editing state out of `NotesView` into a React-free session
       store (`src/notes/noteSession.ts`) created once in `Notch`
@@ -710,7 +753,12 @@ not started / in progress / done / blocked
       `pnpm exec tsc --noEmit` clean, `pnpm build` clean. The dev server also
       restarts cleanly with the new ignore list, so HMR no longer freezes
       after a cargo build.
-## Notes file store completion (2026-11-24)
+## Notes file store completion (2026-11-24) — backend-only, not active UI
+
+> Current behavior note: the Rust markdown file store described below remains
+> registered in `lib.rs`, but no current `src/` code invokes its commands. The
+> active real-mode Notes service (`src/services/tauriServices.ts`) is an
+> in-memory session-only store and never reads or writes disk.
 
 - [x] Replaced the Phase 5 stubs for `notes_list`, `notes_get`, `notes_save`,
       `notes_create` and `notes_delete` with a real local markdown file store.
@@ -819,7 +867,9 @@ not started / in progress / done / blocked
       `{ kinds: ["microphone" | "camera"], app }`.
 - [x] Windows registry access uses the existing `windows` crate's new
       `Win32_System_Registry` feature (no new crate); with `FLOAT_DEBUG=1` raw
-      subkey names are logged locally. Justification in `docs/DECISIONS.md`.
+      subkey names were originally logged locally, but Phase E removed that
+      logging (raw subkey names/paths/app name are no longer logged).
+      Justification in `docs/DECISIONS.md`.
 - [x] Frontend `privacyService.subscribe` uses `registerTauriListener`; new
       starts become 4 s transient activities at priority 97 above charging,
       hover `"none"`, orange mic / green camera (both for combined), fixed
@@ -930,38 +980,6 @@ The Timer tab now talks to the Rust engine and was rebuilt as a single focus.
 Verification: `cargo test` 96 passing, `cargo check` clean, `tsc --noEmit`
 clean, `pnpm build` succeeds, `pnpm test` 30 passing.
 
-The Timer tab now talks to the Rust engine and was rebuilt as a single focus.
-
-- `tauriServices.ts` gained the real `timerService`: `get`/`subscribe` over
-  `timer-state` (listener registered through `registerTauriListener` so
-  `ui_ready` waits for it) plus `timer_get/set/start/pause/resume/reset/adjust/
-  restart`. Snapshots are de-duplicated by `capturedAtMs`. The mock service
-  keeps the same interface and state shape with a wall-clock state machine,
-  250 ms done flip, and localStorage `notch-timer-duration` /
-  `notch-timer-last-custom`.
-- `src/live/useTimer.ts` exposes state, `lastCustomMs` and `remainingMs`,
-  which is interpolated every 250 ms from `endsAtMs` while running. `Notch.tsx`
-  no longer owns a 1 s interval or `timerRemaining`/`timerRunning`/
-  `timerComplete`; compact timer/paused/done activities are derived from the
-  hook.
-- New `TimerView` (panel height 190 in every state, content centred, no card):
-  44px tabular time (`M:SS`, `H:MM:SS` from 1 h); idle −/+ hover circles
-  (tap 1 min, Shift 5, hold accelerates), wheel and ArrowUp/Down (1 min),
-  microwave digit editor with a 2px caret (Enter/Esc/click-away), four 28px
-  text chips + last custom, and a 120×36 white Start pill. Running swaps the
-  chips for a 220×2 progress line with "Ends 3:42 PM" and shows a 36px reset
-  circle + Pause; paused dims to white/60 with "Paused"/Resume; done pulses
-  `0:00` with "Time's up"/Restart. Space starts/pauses/resumes while the tab
-  is open. Chips/progress cross-fade 160 ms, hover buttons 120 ms, all
-  opacity/translate; reduced motion shortens/removes the pulse.
-- Start/Restart still collapse into the compact bar after 450 ms, gated on
-  `compactTimer`; pause/reset/done cancel a pending collapse.
-- Rust payload now also carries `lastCustomMs` for the custom chip, idle
-  `timer_adjust` persists the new `timerDurationMs`, and the engine caches the
-  last custom duration at startup.
-
-Verification: `cargo test` 96 passing, `cargo check` clean, `tsc --noEmit`
-clean, `pnpm build` succeeds, `pnpm test` 30 passing.
 ## Last session (Phase 4A - real timer engine)
 
 Rust now owns the focus timer; the frontend keeps its UI unchanged and will be
@@ -1573,8 +1591,29 @@ Half-done / follow-ups:
 - Phase 6B (Task 4B): React calendar UI and compact bar wired to the canonical calendar service; mock read adapter, formatter helpers, read-model hook, event editor, HTTPS-only Join, Rust-driven meeting reminders, and empty/error/all-day state handling; 98 frontend tests pass with clean TypeScript, build, and diff checks.
 - Home redesign (Phase 6 Task 1): Home mini-box now orders Calendar, Events, Weather, Battery with role=tab semantics and no bottom dots; Weather added to the TS/Rust settings contract (off by default, lenient deserialization, startup default only applied once). Events is a real local entry point: Add/edit opens the shared editor (scrollable fixed header/footer), Save/Delete await `calendar_add_event`/`calendar_update_event`/`calendar_delete_event` + republished snapshot, failures keep the editor open with fixed copy, imported events stay read-only, and a Home-initiated save returns Home with a short status. Weather is a Rust-owned opt-in Open-Meteo integration (`weather.rs`, `HttpGet` trait, 8 s timeout, WMO mapping, 60 min in-memory cache, gated search/forecast commands) with an explicit Settings city search, disclosure, card states and visible attribution; CSP unchanged and no inference of location. 153 frontend tests and 367 Rust tests pass.
 - Build verification: fixed an incomplete test-only `LocalEventDraft.allDay` mapping (`draft.allDay ?? false`, matching Rust serde default). Full `pnpm test`, `pnpm exec tsc --noEmit`, `pnpm build`, `cargo test --locked`, `cargo check --locked`, `pnpm tauri dev` startup and `git diff --check` pass; only pre-existing dead-code warnings in `notes.rs`, line-ending notices and test-harness WebSocket port notices remain. No commit or push.
-- Premium Home UI refinement: retained 540x180 Home and 180px mini-box proportions; tightened mini-box horizontal rhythm while keeping every active label complete and all tabs at 30px; verified all four active tabs and six-row calendar have no horizontal or vertical clipping; refined MusicCard artwork/fallback, type hierarchy, spacing, progress/control alignment and transport hit areas; added reduced-motion handling for transport, equalizer, Join, artwork and shared press transitions; retained pure black shell, existing accents and unchanged non-Home/compact/idle surfaces.
+- Premium Home UI refinement (superseded layout values: the current Home constants are 500x208 / 156 content / 176 mini-box with 24 px inactive tabs; this prior pass retained 540x180 Home and 180px mini-box proportions): retained earlier proportions; tightened mini-box horizontal rhythm while keeping every active label complete and all tabs at 30px; verified all four active tabs and six-row calendar have no horizontal or vertical clipping; refined MusicCard artwork/fallback, type hierarchy, spacing, progress/control alignment and transport hit areas; added reduced-motion handling for transport, equalizer, Join, artwork and shared press transitions; retained pure black shell, existing accents and unchanged non-Home/compact/idle surfaces.
+- Compact-bar hover expand: hovering an expandable compact activity (`hover: "expand"`: music, timer, upcoming calendar event) now opens the existing full notch unpinned on its `expandTab` independent of the `topEdge` hot-zone setting. The shared container morph, 400 ms leave grace, pointer-inside recovery and activity-derived compact/idle target are unchanged, so moving into the panel keeps it open and leaving collapses back to the still-active compact bar (or idle when no activity/compact mode remains). Recording keeps its hover-only stop action and `hover: "none"` transients still do not expand. Focused pure tests cover multi-activity expansion, non-expandable/none/null cases, expanded/no-compact guards and continuous-region grace. 213 frontend tests, 345 Rust tests, `tsc --noEmit`, `pnpm build`, `cargo check --locked` and `git diff --check` pass.
 
-## Future (deferred)
+## Future / remaining gaps (source-verified at audit)
 
-- MusicCard dynamic ambient background: derive a restrained, premium gradient from the dominant colors of the current album artwork. Apply it only to the MusicCard background, with subtle blending and low visual intensity. Preserve the existing dark background when artwork is missing, unavailable or extraction fails. Keep the effect local, lightweight and privacy-friendly. (Not implemented; no dependency added; no color extraction in this task.)
+- **Implemented (uncommitted at audit):** MusicCard dynamic ambient
+  background — `src/live/albumArtPalette.ts` extracts a restrained local
+  gradient from the dominant artwork colors (`extractAlbumArtPalette` +
+  cache), and `MusicCard.tsx` applies it with a 0.45 s (0.12 s reduced motion)
+  opacity transition behind the existing content, preserving the
+  `#121212` dark fallback at opacity 0 when artwork is missing, unavailable
+  or extraction returns `null` (transparent/black/white/greyscale).
+  `albumArtPalette.test.ts` and `MusicCard.test.ts` cover it. No dependency
+  or network call was added.
+- **Deferred / not implemented:** real Capture backend (Snip, recording,
+  MP4, window affinity); Notes disk persistence/folder picker/watcher in the
+  active UI (Rust `notes.rs` commands exist but are unused); calendar OAuth
+  (Google/Microsoft) and keyring tokens; remote ICS subscription; OAuth
+  provider connect/disconnect UI in real mode; autostart registration;
+  Alt-menu suppression; CPU temperature; AMD GPU temperature; tray
+  single-instance beyond the Windows mutex; CI release workflow; project
+  license file.
+- **Verification still open:** interactive FPS run inside the running Float
+  app; real-game FPS from the final installed NSIS bundle; permission
+  revocation; multi-monitor/mixed-DPI tests; a fresh full `pnpm test` /
+  `cargo test --locked` run after this documentation pass.

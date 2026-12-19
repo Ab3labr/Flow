@@ -10,11 +10,17 @@ UI/UX
 - Bundle Inter locally; no remote font imports.
 - Hide inert controls (lyrics, Output device) in the real app until implemented.
 - iCloud provider row hidden. ICS covers it.
-- Calendar tab "+ Add" opens a new minimal add-event sheet; connecting calendars lives in Settings and the empty state.
+- Calendar "+ Add" opens the shared event editor sheet (title, all-day,
+  start/end, description, location); connecting calendars lives in Settings
+  and the empty state. Real-mode connection currently offers local `.ics`
+  import only.
 - "Demo:" toggles exist in mock mode only.
 - Recording's compact-bar slot gets a small hover-only stop button; clicking
   the rest of the bar still opens Capture.
-- Notes folder picker deferred to Phase 8. Webex matches webex.com. Recurrence: server-side for Google/Outlook, RRULE crate for ICS.
+- Notes folder picker is not implemented; the active Notes UI is session-only
+  in memory (Rust file-store commands remain registered but unused). Webex
+  matches webex.com. Recurrence: server-side for Google/Outlook, RRULE crate
+  for ICS.
 - Charging/unplugging shows a 4 s transient compact-bar activity (priority 95,
   no hover); percent-only updates refresh it without restarting its lifetime.
   A percent-only drain never opens the bar: with nothing visible it is ignored.
@@ -130,8 +136,11 @@ Mic/camera indicator
   loaded `nvml.dll`. Missing providers return `null` and the frontend hides the
   group.
 - CPU temperature is represented as `null`. FPS was separately implemented in
-  Phase D and is inactive by default; it does not weaken this baseline. No
-  CPU-temperature elevation, kernel driver, service, or external host is used.
+  Phase D (`performanceFps`); its frontend default and Rust `DEFAULT_SETTINGS`
+  JSON seed are `false`, while Rust `NotchSettings::default()` currently
+  returns `true` (no test asserts the default; discrepancy recorded in
+  `docs/FEATURES.md`). FPS does not weaken this baseline. No CPU-temperature
+  elevation, kernel driver, service, or external host is used.
 - The four settings live on the existing `NotchSettings`, so the normal atomic
   save/migration path is reused and every change applies live. The overlay is a
   fixed 680x34 logical transparent canvas (the bar itself is `w-max` and
@@ -165,7 +174,8 @@ Mic/camera indicator
   RAM used/total slightly wider; NET down/up arrow/rate spacing; values,
   hierarchy, 12 px readings, accent dots, transitions (160 ms, restrained
   slide/scale), slim 34 px height, proportions and positioning unchanged.
-- Phase D FPS provider: optional independent `performanceFps`, off by default;
+- Phase D FPS provider: optional independent `performanceFps` (TS default and
+  Rust JSON seed false; Rust struct default currently true — see caveat);
   FPS only for supported foreground games when Games + Performance bar are on;
   not creative. **Official Intel PresentMon Console Application 2.6.1 x64**
   (`PresentMon-2.6.1-x64.exe`), **MIT License**, source
@@ -202,11 +212,13 @@ Mic/camera indicator
 ## Privacy decisions (permanent owner decision)
 
 - Free, easy to use and private forever. No Float-owned server or database,
-  no account, no analytics, no telemetry, no crash reporting, no automatic
+  no account, no analytics, no telemetry, no remote/automatic crash reporting
+  or upload (local error-level diagnostic logs only, below), no automatic
   update check. User data (notes, settings, timer, calendar) stays on the PC.
 - Network access only for features the user explicitly turns on, directly to
-  the chosen service (Google / Microsoft / ICS). No Float proxy in between,
-  nothing uploaded without a user action. No third-party calls that carry
+  the chosen service (Google / Microsoft / ICS in the owner principle; in
+  current source only the opt-in Weather feature calls Open-Meteo). No Float
+  proxy in between, nothing uploaded without a user action. No third-party calls that carry
   song titles, event titles, note text or other personal content; in
   particular online album-art lookups are forbidden. SMTC thumbnail art is
   read from the local Windows session only. The mic/camera indicator reads only
@@ -295,8 +307,9 @@ Phase 5
   is the Win32 API used to stamp note file names with the user's local time;
   a pure UTC fallback keeps non-Windows builds compiling and testable.
 
-Phase 8
-- tauri-plugin-autostart: launch at startup
+Phase 8 (records intent only; autostart is not implemented)
+- tauri-plugin-autostart: launch at startup (the Settings toggle currently
+  persists `launchAtStartup` only; no autostart plugin is installed).
 - `ureq` ^3.6 with `native-tls` (Windows-target-only dependency): the Weather
   mini-box is the first feature that must reach an HTTPS API, and Tauri has no
   HTTP bridge that keeps the request out of the webview. `ureq` is a small

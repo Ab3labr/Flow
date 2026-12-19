@@ -480,6 +480,7 @@ mod win {
 
   #[derive(Debug, Clone)]
   pub struct ForegroundInfo {
+    pub pid: u32,
     pub app: ForegroundApp,
     pub monitor: ScreenRect,
     pub scale: f64,
@@ -581,6 +582,7 @@ mod win {
       let registered = game_bar_paths.contains(&exe_path.to_ascii_lowercase());
 
       Some(ForegroundInfo {
+        pid,
         app: ForegroundApp::new(&exe_path, covers_monitor, d3d_fullscreen, registered),
         monitor,
         scale,

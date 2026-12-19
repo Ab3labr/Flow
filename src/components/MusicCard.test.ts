@@ -111,10 +111,53 @@ test("missing artwork uses a polished non-fabricated fallback and preserves sess
   const view = await mount(4.5);
   assert.equal(view.container.querySelector("img"), null);
   assert.ok(view.container.querySelector("[data-artwork-fallback]"));
+  const bg = view.container.querySelector("[data-music-background]");
+  assert.ok(bg);
+  assert.equal(bg.getAttribute("data-palette-active"), "false");
   assert.ok((view.container.textContent ?? "").includes("Example video"));
   assert.ok((view.container.textContent ?? "").includes("Example artist"));
   assert.ok((view.container.textContent ?? "").includes("WhatsApp"));
   await view.unmount();
+});
+
+test("late artwork replaces the fallback for the same track without changing metadata", async () => {
+  const artDataUrl =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=";
+  const container = dom.window.document.createElement("div");
+  dom.window.document.body.appendChild(container);
+  const root = client.createRoot(container);
+  const render = (track: Track) =>
+    React.createElement(MusicCard, {
+      track,
+      playing: true,
+      progress: 4.5,
+      volume: 50,
+      onPlayingChange: () => undefined,
+      onSkip: () => undefined,
+      onScrub: () => undefined,
+      onScrubCommit: () => undefined,
+      onVolumeChange: () => undefined,
+    });
+
+  await React.act(async () => {
+    root.render(render({ ...baseTrack }));
+  });
+  const beforeCopy = container.textContent ?? "";
+  assert.equal(container.querySelector("img"), null);
+  assert.ok(container.querySelector("[data-artwork-fallback]"));
+
+  await React.act(async () => {
+    root.render(render({ ...baseTrack, artDataUrl }));
+  });
+  const image = container.querySelector("img");
+  assert.ok(image, "artwork should render as soon as it arrives");
+  assert.equal(image.getAttribute("src"), artDataUrl);
+  assert.equal(container.querySelector("[data-artwork-fallback]"), null);
+  assert.equal(container.textContent ?? "", beforeCopy, "track copy is unchanged");
+  assert.ok((container.textContent ?? "").includes("Example video"));
+
+  await React.act(async () => root.unmount());
+  container.remove();
 });
 
 test("progress boundaries render safe normalized time, percentage and remaining output", async () => {

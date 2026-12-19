@@ -11,7 +11,7 @@
 use image::ImageEncoder;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 
 /// Normal poll cadence for the SMTC thread.
@@ -35,6 +35,8 @@ pub const ART_JPEG_QUALITY: u8 = 85;
 pub const ART_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// ...for this long after each track change, while playing.
 pub const ART_RETRY_WINDOW: Duration = Duration::from_secs(15);
+/// Upper bound on one thumbnail stream, guarding against a malformed size.
+pub const ART_MAX_STREAM_BYTES: u64 = 16 * 1024 * 1024;
 
 /// What the frontend receives: `media_snapshot` + `media-state` payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,6 +75,22 @@ impl MediaSnapshot {
       && self.is_browser == other.is_browser
       && self.album_title == other.album_title
   }
+}
+
+/// True when only the artwork URL changed (same track, playback state and
+/// metadata), e.g. Apple Music's first track replacing a placeholder cover
+/// after the thumbnail becomes available.
+pub fn is_artwork_only_update(previous: &MediaSnapshot, current: &MediaSnapshot) -> bool {
+  previous.title == current.title
+    && previous.artist == current.artist
+    && previous.source == current.source
+    && previous.playing == current.playing
+    && (previous.playback_rate - current.playback_rate).abs() < 1e-6
+    && previous.duration_ms == current.duration_ms
+    && previous.is_music_app == current.is_music_app
+    && previous.is_browser == current.is_browser
+    && previous.album_title == current.album_title
+    && previous.art_data_url != current.art_data_url
 }
 
 /// Transport command executed on the music thread.
@@ -573,17 +591,20 @@ pub fn sniff_art_format(bytes: &[u8]) -> Option<ArtFormat> {
   None
 }
 
-/// Album-art cache identity: title + artist + album. A new key means new art.
+/// Album-art cache identity: selected session + title + artist + album.
+/// A new key means new art; including the session prevents art from one
+/// window/session being attached to another with the same track metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtKey {
+  pub session: String,
   pub title: String,
   pub artist: String,
   pub album: String,
 }
 
 impl ArtKey {
-  fn label(&self) -> String {
-    format!("{} / {} / {}", self.title, self.artist, self.album)
+  pub fn track_key(&self) -> String {
+    format!("{}|{}|{}", self.title, self.artist, self.album)
   }
 }
 
@@ -648,6 +669,694 @@ pub fn base64_encode(input: &[u8]) -> String {
 /// Exact data URL shape the webview expects: `data:<mime>;base64,<data>`.
 pub fn art_data_url(mime: &str, bytes: &[u8]) -> String {
   format!("data:{mime};base64,{}", base64_encode(bytes))
+}
+
+/// Platform boundary for one artwork retrieval. The Windows implementation in
+/// `imp` wraps SMTC; tests use a scripted fake. `fetch_properties(true)` may
+/// reuse the properties already read for the current snapshot, while `false`
+/// must fetch fresh properties from the session (late-arrival retries).
+pub trait ArtIo {
+  type Properties;
+  type Thumbnail;
+  type Stream;
+
+  fn fetch_properties(&mut self, prefer_initial: bool) -> Result<Self::Properties, String>;
+  fn thumbnail(&mut self, properties: &Self::Properties) -> Result<Self::Thumbnail, String>;
+  fn open_stream(&mut self, thumbnail: Self::Thumbnail) -> Result<Self::Stream, String>;
+  fn stream_size(&self, stream: &Self::Stream) -> Result<u64, String>;
+  fn content_type(&self, stream: &Self::Stream) -> String;
+  fn read_chunk(&mut self, stream: &mut Self::Stream, max_bytes: u32) -> Result<Vec<u8>, String>;
+
+  /// Cheap signature of the session's current thumbnail (stream size and
+  /// content type), used during the bounded post-activation verification
+  /// window to notice a placeholder/transient thumbnail being replaced
+  /// without repeatedly downloading the full image. `Ok(None)` means no
+  /// thumbnail reference is currently exposed.
+  fn probe_art_signature(
+    &mut self,
+    _prefer_initial: bool,
+  ) -> Result<Option<ArtSignature>, String> {
+    Ok(None)
+  }
+
+  /// Cheap presence probe used after the retry window is exhausted. It never
+  /// opens the thumbnail stream.
+  fn probe_thumbnail(&mut self, prefer_initial: bool) -> Result<bool, String> {
+    let properties = self.fetch_properties(prefer_initial)?;
+    Ok(self.thumbnail(&properties).is_ok())
+  }
+}
+
+/// Lightweight identity of the thumbnail stream currently exposed by SMTC.
+/// Comparing this catches Apple Music's placeholder -> real cover swap
+/// without reading or hashing the image on every verification probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtSignature {
+  pub expected_bytes: u64,
+  pub content_type: String,
+}
+
+#[derive(Debug, Default)]
+struct ArtAttemptOutcome {
+  retry: u32,
+  properties_ok: bool,
+  thumbnail_present: bool,
+  opened: bool,
+  expected_bytes: u64,
+  read_bytes: usize,
+  content_type: String,
+  format: Option<ArtFormat>,
+  conversion: String,
+  data_url_len: usize,
+  url: Option<String>,
+  failure: Option<String>,
+  /// Transient failures (I/O, truncated stream, missing data) may be retried
+  /// after an exhausted window on playback resume; invalid/undecodable bytes
+  /// are permanent.
+  retryable: bool,
+}
+
+impl ArtAttemptOutcome {
+  /// Structured one-line diagnostic for an attempt. Deliberately contains only
+  /// metadata and lengths, never the image bytes or the base64 data URL.
+  fn diagnostic_line(&self, key: &ArtKey) -> String {
+    let sniffed = self.format.map(ArtFormat::mime).unwrap_or("unknown");
+    let conversion = if self.conversion.is_empty() {
+      "none"
+    } else {
+      self.conversion.as_str()
+    };
+    let result = if self.url.is_some() { "ok" } else { "null" };
+    let reason = self.failure.as_deref().unwrap_or("");
+    format!(
+      "media: art session={:?} title={:?} artist={:?} key={:?} retry={} properties_ok={} thumbnail={} opened={} expected_bytes={} read_bytes={} contentType={:?} sniffed={:?} conversion={:?} data-url-len={} result={} reason={:?}",
+      key.session,
+      key.title,
+      key.artist,
+      key.track_key(),
+      self.retry,
+      self.properties_ok,
+      self.thumbnail_present,
+      self.opened,
+      self.expected_bytes,
+      self.read_bytes,
+      self.content_type,
+      sniffed,
+      conversion,
+      self.data_url_len,
+      result,
+      reason
+    )
+  }
+
+  fn stale_line(&self, key: &ArtKey, discard_reason: &str) -> String {
+    let result = if self.url.is_some() { "ok" } else { "null" };
+    format!(
+      "media: art session={:?} title={:?} artist={:?} key={:?} retry={} discarded=true discard_reason={:?} data-url-len={} result={}",
+      key.session,
+      key.title,
+      key.artist,
+      key.track_key(),
+      self.retry,
+      discard_reason,
+      self.data_url_len,
+      result
+    )
+  }
+}
+
+#[derive(Debug)]
+struct PreparedArt {
+  bytes: Vec<u8>,
+  mime: &'static str,
+  conversion: &'static str,
+}
+
+/// Validates and normalises thumbnail bytes. Native PNG/JPEG are embedded
+/// verbatim only after a decode check succeeds, so truncated or corrupt bytes
+/// can never be cached as artwork. Everything else is re-encoded.
+fn prepare_art(bytes: &[u8], format: Option<ArtFormat>) -> Result<PreparedArt, String> {
+  let length = bytes.len() as u64;
+  match format {
+    Some(fmt) if fmt.is_native() => {
+      if length > ART_DOWNSCALE_BYTES {
+        if let Some(jpeg) = downscale_jpeg(bytes) {
+          return Ok(PreparedArt {
+            bytes: jpeg,
+            mime: "image/jpeg",
+            conversion: "downscaled-jpeg",
+          });
+        }
+        if length < ART_MAX_ORIGINAL_BYTES && image::load_from_memory(bytes).is_ok() {
+          return Ok(PreparedArt {
+            bytes: bytes.to_vec(),
+            mime: fmt.mime(),
+            conversion: "verbatim-downscale-failed",
+          });
+        }
+        Err(format!(
+          "decode-or-downscale-failed format={} bytes={length}",
+          fmt.mime()
+        ))
+      } else if image::load_from_memory(bytes).is_ok() {
+        Ok(PreparedArt {
+          bytes: bytes.to_vec(),
+          mime: fmt.mime(),
+          conversion: "verbatim",
+        })
+      } else {
+        Err(format!("decode-failed format={} bytes={length}", fmt.mime()))
+      }
+    }
+    Some(fmt) => match downscale_jpeg(bytes) {
+      Some(jpeg) => Ok(PreparedArt {
+        bytes: jpeg,
+        mime: "image/jpeg",
+        conversion: "reencoded-jpeg",
+      }),
+      None => Err(format!(
+        "decode-or-reencode-failed format={} bytes={length}",
+        fmt.mime()
+      )),
+    },
+    None => match reencode_png(bytes) {
+      Some(png) => Ok(PreparedArt {
+        bytes: png,
+        mime: "image/png",
+        conversion: "reencoded-png",
+      }),
+      None => Err(format!("unrecognised-bytes-undecodable bytes={length}")),
+    },
+  }
+}
+
+fn finish_art_attempt(key: &ArtKey, outcome: ArtAttemptOutcome, debug: bool) -> ArtAttemptOutcome {
+  if debug {
+    log::info!("{}", outcome.diagnostic_line(key));
+  }
+  outcome
+}
+
+/// One complete art attempt with stage-by-stage failure classification and
+/// structured diagnostics (never logging the base64/data URL payload).
+fn art_attempt<S: ArtIo>(
+  io: &mut S,
+  prefer_initial: bool,
+  key: &ArtKey,
+  retry: u32,
+  debug: bool,
+) -> ArtAttemptOutcome {
+  let mut outcome = ArtAttemptOutcome {
+    retry: retry,
+    retryable: true,
+    ..Default::default()
+  };
+
+  let properties = match io.fetch_properties(prefer_initial) {
+    Ok(properties) => {
+      outcome.properties_ok = true;
+      properties
+    }
+    Err(err) => {
+      outcome.failure = Some(format!("properties: {err}"));
+      return finish_art_attempt(key, outcome, debug);
+    }
+  };
+
+  let thumbnail = match io.thumbnail(&properties) {
+    Ok(thumbnail) => {
+      outcome.thumbnail_present = true;
+      thumbnail
+    }
+    Err(err) => {
+      outcome.failure = Some(format!("thumbnail: {err}"));
+      return finish_art_attempt(key, outcome, debug);
+    }
+  };
+
+  let mut stream = match io.open_stream(thumbnail) {
+    Ok(stream) => {
+      outcome.opened = true;
+      stream
+    }
+    Err(err) => {
+      outcome.failure = Some(format!("open: {err}"));
+      return finish_art_attempt(key, outcome, debug);
+    }
+  };
+
+  let expected = match io.stream_size(&stream) {
+    Ok(size) => size,
+    Err(err) => {
+      outcome.failure = Some(format!("size: {err}"));
+      return finish_art_attempt(key, outcome, debug);
+    }
+  };
+  outcome.expected_bytes = expected;
+  outcome.content_type = io.content_type(&stream);
+  if expected == 0 {
+    outcome.failure = Some("empty-stream".into());
+    return finish_art_attempt(key, outcome, debug);
+  }
+  if expected > ART_MAX_STREAM_BYTES {
+    outcome.failure = Some(format!(
+      "stream-too-large expected={expected} limit={ART_MAX_STREAM_BYTES}"
+    ));
+    return finish_art_attempt(key, outcome, debug);
+  }
+
+  let mut bytes = Vec::with_capacity(expected as usize);
+  let mut read_error: Option<String> = None;
+  while (bytes.len() as u64) < expected {
+    let remaining = expected - bytes.len() as u64;
+    let max_bytes = remaining.min(u32::MAX as u64) as u32;
+    match io.read_chunk(&mut stream, max_bytes) {
+      Ok(chunk) if chunk.is_empty() => break,
+      Ok(chunk) => bytes.extend_from_slice(&chunk),
+      Err(err) => {
+        read_error = Some(format!("read: {err}"));
+        break;
+      }
+    }
+  }
+  outcome.read_bytes = bytes.len();
+
+  if let Some(err) = read_error {
+    outcome.failure = Some(err);
+    return finish_art_attempt(key, outcome, debug);
+  }
+  if bytes.is_empty() {
+    outcome.failure = Some("empty-read".into());
+    return finish_art_attempt(key, outcome, debug);
+  }
+  if (bytes.len() as u64) < expected {
+    outcome.failure = Some(format!(
+      "truncated-stream expected={expected} read={}",
+      bytes.len()
+    ));
+    return finish_art_attempt(key, outcome, debug);
+  }
+
+  outcome.format = sniff_art_format(&bytes);
+  match prepare_art(&bytes, outcome.format) {
+    Ok(prepared) => {
+      outcome.conversion = format!(
+        "{} output_bytes={}",
+        prepared.conversion,
+        prepared.bytes.len()
+      );
+      let url = art_data_url(prepared.mime, &prepared.bytes);
+      outcome.data_url_len = url.len();
+      outcome.url = Some(url);
+    }
+    Err(reason) => {
+      outcome.failure = Some(reason);
+      outcome.retryable = false;
+    }
+  }
+
+  finish_art_attempt(key, outcome, debug)
+}
+
+/// Album-art cache and retry state. Retry time only advances while the track
+/// is playing, so a paused/buffering track cannot burn the 15 s retry window.
+/// After the window is exhausted, a single new attempt is allowed if SMTC
+/// later starts exposing a thumbnail reference where none existed before.
+///
+/// A first successful attempt is also kept under a bounded verification
+/// window: Apple Music can briefly expose a placeholder thumbnail while the
+/// real cover is still loading, then swap the thumbnail without changing the
+/// track metadata. The verification probe compares the thumbnail stream
+/// signature at the same retry cadence and refreshes only when it changes.
+#[derive(Default)]
+pub struct ArtCache {
+  key: Option<ArtKey>,
+  generation: u64,
+  url: Option<String>,
+  signature: Option<ArtSignature>,
+  verifying: bool,
+  next_verify: Option<Instant>,
+  attempts: u32,
+  retry_elapsed: Duration,
+  last_seen: Option<Instant>,
+  last_playing: bool,
+  next_retry: Option<Instant>,
+  exhausted: bool,
+  last_thumbnail_present: Option<bool>,
+  last_retryable: bool,
+  resume_retry_used: bool,
+}
+
+impl ArtCache {
+  fn activate(&mut self, key: &ArtKey, now: Instant, playing: bool) -> u64 {
+    if self.key.as_ref() != Some(key) {
+      self.key = Some(key.clone());
+      self.generation = self.generation.wrapping_add(1);
+      self.url = None;
+      self.signature = None;
+      self.verifying = false;
+      self.next_verify = None;
+      self.attempts = 0;
+      self.retry_elapsed = Duration::ZERO;
+      self.last_seen = Some(now);
+      self.last_playing = playing;
+      self.next_retry = None;
+      self.exhausted = false;
+      self.last_thumbnail_present = None;
+      self.last_retryable = false;
+      self.resume_retry_used = false;
+    }
+    self.generation
+  }
+
+  fn advance(&mut self, now: Instant, playing: bool) {
+    if let Some(last) = self.last_seen {
+      let delta = now.saturating_duration_since(last);
+      // Only time between two playing observations counts toward the retry
+      // window. A pause (or a long gap while paused) must not burn it.
+      if playing && self.last_playing && !self.exhausted {
+        self.retry_elapsed = self.retry_elapsed.saturating_add(delta);
+      }
+    }
+    self.last_seen = Some(now);
+    self.last_playing = playing;
+  }
+
+  fn apply_attempt(
+    &mut self,
+    key: &ArtKey,
+    generation: u64,
+    outcome: &ArtAttemptOutcome,
+    debug: bool,
+  ) -> Option<String> {
+    if self.generation != generation || self.key.as_ref() != Some(key) {
+      if debug {
+        log::info!(
+          "{}",
+          outcome.stale_line(key, "track-or-session-changed")
+        );
+      }
+      return None;
+    }
+
+    if outcome.properties_ok {
+      self.last_thumbnail_present = Some(outcome.thumbnail_present);
+    }
+    self.last_retryable = outcome.retryable;
+    if let Some(url) = &outcome.url {
+      if self.url.is_none() {
+        // Start the verification window from the first usable artwork, not
+        // from earlier missing-thumbnail retries.
+        self.retry_elapsed = Duration::ZERO;
+      }
+      self.url = Some(url.clone());
+      self.signature = Some(ArtSignature {
+        expected_bytes: outcome.expected_bytes,
+        content_type: outcome.content_type.clone(),
+      });
+      self.verifying = true;
+      self.next_verify = self.last_seen.map(|seen| seen + ART_RETRY_INTERVAL);
+      self.next_retry = None;
+      self.exhausted = false;
+      return Some(url.clone());
+    }
+    None
+  }
+}
+
+/// Returns the current artwork data URL, attempting/retrying as needed.
+fn art_for<S: ArtIo>(
+  io: &mut S,
+  key: &ArtKey,
+  playing: bool,
+  now: Instant,
+  cache: &mut ArtCache,
+  debug: bool,
+) -> Option<String> {
+  if cache.key.as_ref() != Some(key) {
+    let generation = cache.activate(key, now, playing);
+    cache.attempts = 1;
+    if debug {
+      log::info!(
+        "media: initial_art_attempt at_ms={} session={:?} title={:?} artist={:?} album={:?} key={:?} attempt=1 playing={}",
+        unix_now().0,
+        key.session,
+        key.title,
+        key.artist,
+        key.album,
+        key.track_key(),
+        playing
+      );
+    }
+    let outcome = art_attempt(io, true, key, 1, debug);
+    let result = cache.apply_attempt(key, generation, &outcome, debug);
+    if result.is_none() {
+      cache.retry_elapsed = Duration::ZERO;
+      cache.next_retry = Some(now + ART_RETRY_INTERVAL);
+      if debug {
+        log::info!(
+          "media: retry_scheduled at_ms={} session={:?} title={:?} artist={:?} key={:?} attempt={} next_retry_in_ms={} reason={:?}",
+          unix_now().0,
+          key.session,
+          key.title,
+          key.artist,
+          key.track_key(),
+          cache.attempts,
+          ART_RETRY_INTERVAL.as_millis(),
+          "initial-art-unavailable"
+        );
+      }
+    }
+    return result;
+  }
+
+  let generation = cache.generation;
+  let resumed = playing && !cache.last_playing;
+  cache.advance(now, playing);
+
+  if let Some(url) = cache.url.clone() {
+    if !cache.verifying {
+      return Some(url);
+    }
+    if cache.retry_elapsed >= ART_RETRY_WINDOW {
+      cache.verifying = false;
+      cache.next_verify = None;
+      if debug {
+        log::info!(
+          "media: artwork_verification_done at_ms={} session={:?} title={:?} artist={:?} key={:?} attempts={} reason={:?}",
+          unix_now().0,
+          key.session,
+          key.title,
+          key.artist,
+          key.track_key(),
+          cache.attempts,
+          "verification-window-elapsed"
+        );
+      }
+      return Some(url);
+    }
+    if !playing {
+      return Some(url);
+    }
+    if cache.next_verify.is_some_and(|at| now < at) {
+      return Some(url);
+    }
+    cache.next_verify = Some(now + ART_RETRY_INTERVAL);
+    match io.probe_art_signature(false) {
+      Ok(Some(signature)) if cache.signature.as_ref() != Some(&signature) => {
+        if debug {
+          let previous = cache.signature.as_ref();
+          log::info!(
+            "media: thumbnail_became_available at_ms={} session={:?} title={:?} artist={:?} key={:?} prev_bytes={} new_bytes={} prev_content_type={:?} new_content_type={:?} trigger={:?}",
+            unix_now().0,
+            key.session,
+            key.title,
+            key.artist,
+            key.track_key(),
+            previous.map(|value| value.expected_bytes).unwrap_or(0),
+            signature.expected_bytes,
+            previous
+              .map(|value| value.content_type.as_str())
+              .unwrap_or(""),
+            signature.content_type,
+            "thumbnail-signature-changed"
+          );
+        }
+        cache.attempts += 1;
+        let retry = cache.attempts;
+        let outcome = art_attempt(io, false, key, retry, debug);
+        let updated = cache.apply_attempt(key, generation, &outcome, debug);
+        if let Some(new_url) = updated {
+          if new_url != url && debug {
+            log::info!(
+              "media: artwork_updated at_ms={} session={:?} title={:?} artist={:?} key={:?} attempt={} artwork_only=true old_url_len={} new_url_len={}",
+              unix_now().0,
+              key.session,
+              key.title,
+              key.artist,
+              key.track_key(),
+              retry,
+              url.len(),
+              new_url.len()
+            );
+          }
+          return Some(new_url);
+        }
+        cache.next_verify = Some(now + ART_RETRY_INTERVAL);
+        if debug {
+          log::info!(
+            "media: artwork_update_failed at_ms={} session={:?} title={:?} artist={:?} key={:?} attempt={} keeping_cached=true",
+            unix_now().0,
+            key.session,
+            key.title,
+            key.artist,
+            key.track_key(),
+            retry
+          );
+        }
+        return cache.url.clone().or(Some(url));
+      }
+      Ok(_) => Some(url),
+      Err(err) => {
+        if debug {
+          log::info!(
+            "media: art_signature_probe at_ms={} session={:?} title={:?} artist={:?} key={:?} result=err error={:?} keeping_cached=true",
+            unix_now().0,
+            key.session,
+            key.title,
+            key.artist,
+            key.track_key(),
+            err
+          );
+        }
+        Some(url)
+      }
+    }
+  } else {
+    if playing && !cache.exhausted && cache.retry_elapsed >= ART_RETRY_WINDOW {
+      cache.exhausted = true;
+      cache.next_retry = None;
+      if debug {
+        log::info!(
+          "media: art session={:?} title={:?} artist={:?} key={:?} retry=exhausted attempts={} reason={:?} at_ms={}",
+          key.session,
+          key.title,
+          key.artist,
+          key.track_key(),
+          cache.attempts,
+          "retry-window-exhausted",
+          unix_now().0
+        );
+      }
+    }
+    if !playing {
+      return None;
+    }
+
+    if cache.exhausted {
+      // No more timed polling. But a fresh snapshot property can still reveal
+      // that a previously absent thumbnail became available later (e.g. Apple
+      // Music populated it after a network/cache delay), and resuming playback
+      // gets one bounded retry for transients that outlasted the window.
+      let probe = io.probe_thumbnail(true);
+      match &probe {
+        Ok(present) => {
+          if debug {
+            log::info!(
+              "media: presence_probe at_ms={} session={:?} title={:?} artist={:?} key={:?} present={} attempts={}",
+              unix_now().0,
+              key.session,
+              key.title,
+              key.artist,
+              key.track_key(),
+              present,
+              cache.attempts
+            );
+          }
+        }
+        Err(err) => {
+          if debug {
+            log::info!(
+              "media: presence_probe at_ms={} session={:?} title={:?} artist={:?} key={:?} result=err error={:?}",
+              unix_now().0,
+              key.session,
+              key.title,
+              key.artist,
+              key.track_key(),
+              err
+            );
+          }
+        }
+      }
+      if let Ok(present) = probe {
+        let was_present = cache.last_thumbnail_present;
+        cache.last_thumbnail_present = Some(present);
+        let new_reference = present && was_present != Some(true);
+        let resume_retry =
+          present && resumed && cache.last_retryable && !cache.resume_retry_used;
+        if new_reference || resume_retry {
+          cache.resume_retry_used = true;
+          cache.attempts += 1;
+          let retry = cache.attempts;
+          if debug {
+            log::info!(
+              "media: initial_art_retry at_ms={} session={:?} title={:?} artist={:?} key={:?} attempt={} trigger={:?}",
+              unix_now().0,
+              key.session,
+              key.title,
+              key.artist,
+              key.track_key(),
+              retry,
+              if new_reference {
+                "thumbnail-became-available"
+              } else {
+                "playback-resumed"
+              }
+            );
+          }
+          let outcome = art_attempt(io, false, key, retry, debug);
+          return cache.apply_attempt(key, generation, &outcome, debug);
+        }
+      }
+      return None;
+    }
+
+    if cache.next_retry.is_some_and(|at| now < at) {
+      return None;
+    }
+    cache.next_retry = Some(now + ART_RETRY_INTERVAL);
+    cache.attempts += 1;
+    let retry = cache.attempts;
+    if debug {
+      log::info!(
+        "media: initial_art_retry at_ms={} session={:?} title={:?} artist={:?} key={:?} attempt={} trigger={:?} next_retry_in_ms={}",
+        unix_now().0,
+        key.session,
+        key.title,
+        key.artist,
+        key.track_key(),
+        retry,
+        "scheduled-retry",
+        ART_RETRY_INTERVAL.as_millis()
+      );
+    }
+    let outcome = art_attempt(io, false, key, retry, debug);
+    let result = cache.apply_attempt(key, generation, &outcome, debug);
+    if result.is_none() && debug {
+      log::info!(
+        "media: retry_scheduled at_ms={} session={:?} title={:?} artist={:?} key={:?} attempt={} next_retry_in_ms={} reason={:?}",
+        unix_now().0,
+        key.session,
+        key.title,
+        key.artist,
+        key.track_key(),
+        cache.attempts,
+        ART_RETRY_INTERVAL.as_millis(),
+        "retry-failed"
+      );
+    }
+    result
+  }
 }
 
 /// Unix milliseconds and WinRT ticks (100 ns since 1601-01-01 UTC) from the
@@ -721,13 +1430,11 @@ pub fn needs_resync(previous: &MediaSnapshot, current: &MediaSnapshot, now_ms: i
 #[cfg(target_os = "windows")]
 mod imp {
   use super::{
-    art_data_url, choose_candidate, corrected_position_ticks, debug_enabled, downscale_jpeg,
-    is_browser, is_music_app, reencode_png, session_class, sniff_art_format, source_label,
-    ticks_to_ms, track_duration_ms, unix_now, ArtFormat, ArtKey, ChoiceReason, CommandMessage,
-    LastState, MediaCommand, MediaSnapshot, MediaState, SessionHistory, SessionInfo,
-    ART_DOWNSCALE_BYTES, ART_MAX_ORIGINAL_BYTES, ART_RETRY_INTERVAL, ART_RETRY_WINDOW,
-    BROWSER_ALBUM_HEURISTIC, FAST_POLL_INTERVAL, FAST_POLL_WINDOW, POLL_INTERVAL,
-    SESSION_CLASS_BROWSER,
+    art_for, choose_candidate, corrected_position_ticks, debug_enabled, is_artwork_only_update,
+    is_browser, is_music_app, session_class, source_label, ticks_to_ms, track_duration_ms,
+    unix_now, ArtCache, ArtIo, ArtKey, ArtSignature, ChoiceReason, CommandMessage, LastState,
+    MediaCommand, MediaSnapshot, MediaState, SessionHistory, SessionInfo, BROWSER_ALBUM_HEURISTIC,
+    FAST_POLL_INTERVAL, FAST_POLL_WINDOW, POLL_INTERVAL, SESSION_CLASS_BROWSER,
   };
   use std::collections::{HashMap, HashSet};
   use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -741,19 +1448,119 @@ mod imp {
     GlobalSystemMediaTransportControlsSessionMediaProperties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
   };
-  use windows::Storage::Streams::DataReader;
+  use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
   use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
   type Manager = GlobalSystemMediaTransportControlsSessionManager;
   type Session = GlobalSystemMediaTransportControlsSession;
 
-  #[derive(Default)]
-  struct ArtCache {
-    key: Option<ArtKey>,
-    url: Option<String>,
-    /// First attempt with no art for the current key (starts the retry window).
-    retry_since: Option<Instant>,
-    next_retry: Option<Instant>,
+  struct WinArtIo<'a> {
+    session: &'a Session,
+    initial: Option<GlobalSystemMediaTransportControlsSessionMediaProperties>,
+  }
+
+  struct WinArtStream {
+    reader: DataReader,
+    size: u64,
+    content_type: String,
+  }
+
+  impl ArtIo for WinArtIo<'_> {
+    type Properties = GlobalSystemMediaTransportControlsSessionMediaProperties;
+    type Thumbnail = IRandomAccessStreamReference;
+    type Stream = WinArtStream;
+
+    fn fetch_properties(&mut self, prefer_initial: bool) -> Result<Self::Properties, String> {
+      if prefer_initial {
+        if let Some(properties) = self.initial.take() {
+          return Ok(properties);
+        }
+      }
+      self
+        .session
+        .TryGetMediaPropertiesAsync()
+        .and_then(|operation| operation.join())
+        .map_err(|err| err.to_string())
+    }
+
+    fn thumbnail(&mut self, properties: &Self::Properties) -> Result<Self::Thumbnail, String> {
+      properties.Thumbnail().map_err(|err| err.to_string())
+    }
+
+    fn open_stream(&mut self, thumbnail: Self::Thumbnail) -> Result<Self::Stream, String> {
+      let stream = thumbnail
+        .OpenReadAsync()
+        .and_then(|operation| operation.join())
+        .map_err(|err| format!("OpenReadAsync: {err}"))?;
+      let size = stream
+        .Size()
+        .map_err(|err| format!("Size: {err}"))? as u64;
+      let content_type = stream
+        .ContentType()
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+      let input = stream
+        .GetInputStreamAt(0)
+        .map_err(|err| format!("GetInputStreamAt: {err}"))?;
+      let reader = DataReader::CreateDataReader(&input)
+        .map_err(|err| format!("CreateDataReader: {err}"))?;
+      Ok(WinArtStream {
+        reader,
+        size,
+        content_type,
+      })
+    }
+
+    fn stream_size(&self, stream: &Self::Stream) -> Result<u64, String> {
+      Ok(stream.size)
+    }
+
+    fn content_type(&self, stream: &Self::Stream) -> String {
+      stream.content_type.clone()
+    }
+
+    fn probe_art_signature(
+      &mut self,
+      prefer_initial: bool,
+    ) -> Result<Option<ArtSignature>, String> {
+      let properties = self.fetch_properties(prefer_initial)?;
+      let thumbnail = match self.thumbnail(&properties) {
+        Ok(thumbnail) => thumbnail,
+        Err(_) => return Ok(None),
+      };
+      let stream = thumbnail
+        .OpenReadAsync()
+        .and_then(|operation| operation.join())
+        .map_err(|err| format!("OpenReadAsync: {err}"))?;
+      let expected_bytes = stream
+        .Size()
+        .map_err(|err| format!("Size: {err}"))? as u64;
+      let content_type = stream
+        .ContentType()
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+      Ok(Some(ArtSignature {
+        expected_bytes,
+        content_type,
+      }))
+    }
+
+    fn read_chunk(&mut self, stream: &mut Self::Stream, max_bytes: u32) -> Result<Vec<u8>, String> {
+      let loaded = stream
+        .reader
+        .LoadAsync(max_bytes)
+        .and_then(|operation| operation.join())
+        .map_err(|err| format!("LoadAsync: {err}"))?;
+      if loaded == 0 {
+        return Ok(Vec::new());
+      }
+      let mut chunk = vec![0u8; loaded as usize];
+      stream
+        .reader
+        .ReadBytes(&mut chunk)
+        .map_err(|err| format!("ReadBytes: {err}"))?;
+      Ok(chunk)
+    }
   }
 
   struct Polled {
@@ -806,6 +1613,9 @@ mod imp {
       "media: SMTC polling every {} ms",
       POLL_INTERVAL.as_millis()
     );
+    if debug_enabled() {
+      log::info!("media: art diagnostics active (FLOAT_DEBUG=1)");
+    }
 
     let mut manager: Option<Manager> = None;
     let mut art = ArtCache::default();
@@ -813,6 +1623,7 @@ mod imp {
     let mut history = SessionHistory::default();
     let mut shown: Option<Session> = None;
     let mut shown_key: Option<String> = None;
+    let mut tracked_identity: Option<(String, String, String, String)> = None;
     let mut logged_ids: HashSet<String> = HashSet::new();
     let mut last_debug: Option<Instant> = None;
     let mut manager_error_logged = false;
@@ -834,6 +1645,7 @@ mod imp {
       let now_ms = unix_now().0;
       let session_changed = polled.key != shown_key;
       if session_changed {
+        let initial_selection = shown_key.is_none();
         match (&polled.key, &polled.app_id, polled.reason) {
           (Some(key), Some(app_id), Some(reason)) => log::info!(
             "media: switch -> {key} (app={app_id}, class={}, reason={})",
@@ -842,7 +1654,69 @@ mod imp {
           ),
           _ => log::info!("media: switch -> none"),
         }
+        if debug_enabled() {
+          match (&polled.key, &polled.app_id, polled.reason) {
+            (Some(key), Some(app_id), Some(reason)) => log::info!(
+              "media: selected_music_session at_ms={} session={:?} app={:?} class={} playing={} reason={:?} initial={}",
+              now_ms,
+              key,
+              app_id,
+              polled.class,
+              polled.snapshot.as_ref().map(|s| s.playing).unwrap_or(false),
+              reason.as_str(),
+              initial_selection
+            ),
+            _ => log::info!(
+              "media: selected_music_session at_ms={} session=none initial={}",
+              now_ms,
+              initial_selection
+            ),
+          }
+        }
         shown_key = polled.key.clone();
+      }
+
+      let identity = polled.snapshot.as_ref().map(|snapshot| {
+        (
+          polled.key.clone().unwrap_or_default(),
+          snapshot.title.clone(),
+          snapshot.artist.clone(),
+          snapshot.album_title.clone().unwrap_or_default(),
+        )
+      });
+      if identity != tracked_identity {
+        if debug_enabled() {
+          if let Some((key, title, artist, album)) = &identity {
+            log::info!(
+              "media: session_track_changed at_ms={} session={:?} title={:?} artist={:?} album={:?} playing={} metadata_result={:?} art_present={} art_url_len={}",
+              now_ms,
+              key,
+              title,
+              artist,
+              album,
+              polled.snapshot.as_ref().map(|s| s.playing).unwrap_or(false),
+              "ok",
+              polled
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.art_data_url.as_ref())
+                .is_some(),
+              polled
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.art_data_url.as_ref())
+                .map(|u| u.len())
+                .unwrap_or(0)
+            );
+          } else {
+            log::info!(
+              "media: session_track_changed at_ms={} session=none metadata_result={:?}",
+              now_ms,
+              "none"
+            );
+          }
+        }
+        tracked_identity = identity;
       }
 
       if last.changed(&polled.snapshot, now_ms, session_changed) {
@@ -860,7 +1734,39 @@ mod imp {
           None => log::info!("media: state -> no session"),
         }
 
-        if let Err(err) = app.emit("media-state", polled.snapshot.clone()) {
+        let artwork_only = match (&last, &polled.snapshot) {
+          (LastState::Session(previous), Some(current)) => {
+            is_artwork_only_update(previous, current)
+          }
+          _ => false,
+        };
+        let emit_result = app.emit("media-state", polled.snapshot.clone());
+        if debug_enabled() {
+          match &polled.snapshot {
+            Some(snapshot) => log::info!(
+              "media: frontend_emission at_ms={} event={:?} session={:?} title={:?} artist={:?} playing={} captured_at_ms={} artwork_only={} has_art={} art_url_len={} emit_result={}",
+              now_ms,
+              "media-state",
+              polled.key,
+              snapshot.title,
+              snapshot.artist,
+              snapshot.playing,
+              snapshot.captured_at_ms,
+              artwork_only,
+              snapshot.art_data_url.is_some(),
+              snapshot.art_data_url.as_ref().map(|u| u.len()).unwrap_or(0),
+              if emit_result.is_ok() { "ok" } else { "err" }
+            ),
+            None => log::info!(
+              "media: frontend_emission at_ms={} event={:?} session={:?} artwork_only=false has_art=false emit_result={}",
+              now_ms,
+              "media-state",
+              polled.key,
+              if emit_result.is_ok() { "ok" } else { "err" }
+            ),
+          }
+        }
+        if let Err(err) = emit_result {
           log::warn!("media: failed to emit media-state: {err}");
         }
         last = match polled.snapshot.clone() {
@@ -951,10 +1857,13 @@ mod imp {
       for info in &infos {
         if logged_ids.insert(info.key.clone()) {
           log::info!(
-            "media: session seen -> {} (app={}, class={})",
+            "media: session_discovered at_ms={} session={:?} app={:?} class={} playing={} system_current={}",
+            unix_now().0,
             info.key,
             info.app_id,
-            session_class(&info.app_id)
+            session_class(&info.app_id),
+            info.playing,
+            info.system_current
           );
         }
       }
@@ -977,7 +1886,7 @@ mod imp {
     let class = session_class(&app_id);
     let key = choice.key.clone();
 
-    match read_snapshot(&session, art, last_debug) {
+    match read_snapshot(&session, &key, art, last_debug) {
       Ok(snapshot) => {
         *session_error_logged = false;
         Polled {
@@ -1122,11 +2031,30 @@ mod imp {
 
   fn read_snapshot(
     session: &Session,
+    session_key: &str,
     art: &mut ArtCache,
     last_debug: &mut Option<Instant>,
   ) -> WinResult<MediaSnapshot> {
+    let debug = debug_enabled();
     let app_id = session.SourceAppUserModelId()?.to_string();
-    let properties = session.TryGetMediaPropertiesAsync()?.join()?;
+    let properties_started_ms = unix_now().0;
+    let properties = match session.TryGetMediaPropertiesAsync().and_then(|operation| operation.join())
+    {
+      Ok(properties) => properties,
+      Err(err) => {
+        if debug {
+          log::info!(
+            "media: initial_properties_ready at_ms={} session={:?} app={:?} result=err error={:?}",
+            unix_now().0,
+            session_key,
+            app_id,
+            err.to_string()
+          );
+        }
+        return Err(err);
+      }
+    };
+    let initial_thumbnail_ref = properties.Thumbnail().is_ok();
     let title = properties.Title()?.to_string();
     let artist = properties.Artist()?.to_string();
     let album_title = properties
@@ -1165,7 +2093,7 @@ mod imp {
       duration_ticks,
     );
 
-    if debug_enabled() {
+    if debug {
       let due = last_debug.map_or(true, |at| at.elapsed() >= Duration::from_secs(5));
       if due {
         log::info!(
@@ -1178,11 +2106,36 @@ mod imp {
     let music_app = is_music_app(&app_id, album_title.as_deref());
     let browser = is_browser(&app_id);
     let art_key = ArtKey {
+      session: session_key.to_string(),
       title: title.clone(),
       artist: artist.clone(),
       album: album_title.clone().unwrap_or_default(),
     };
-    let art_data_url = art_for(session, &properties, &art_key, playing, art);
+    if debug && art.key.as_ref() != Some(&art_key) {
+      log::info!(
+        "media: initial_properties_ready at_ms={} session={:?} app={:?} result=ok started_at_ms={} title={:?} artist={:?} album={:?} initial_thumbnail_ref={}",
+        unix_now().0,
+        session_key,
+        app_id,
+        properties_started_ms,
+        title,
+        artist,
+        album_title.as_deref().unwrap_or(""),
+        initial_thumbnail_ref
+      );
+    }
+    let mut art_io = WinArtIo {
+      session,
+      initial: Some(properties),
+    };
+    let art_data_url = art_for(
+      &mut art_io,
+      &art_key,
+      playing,
+      Instant::now(),
+      art,
+      debug,
+    );
 
     Ok(MediaSnapshot {
       title,
@@ -1200,248 +2153,6 @@ mod imp {
     })
   }
 
-  /// Art cache + late-arrival retry. The first fetch uses the properties read
-  /// for this snapshot; retries re-fetch them because Apple Music may only
-  /// expose `Thumbnail()` in a later fetch. A null is never final: while
-  /// playing it is retried for 15 s after each track change.
-  fn art_for(
-    session: &Session,
-    properties: &GlobalSystemMediaTransportControlsSessionMediaProperties,
-    key: &ArtKey,
-    playing: bool,
-    cache: &mut ArtCache,
-  ) -> Option<String> {
-    let label = key.label();
-
-    if cache.key.as_ref() != Some(key) {
-      cache.key = Some(key.clone());
-      cache.url = None;
-      cache.retry_since = None;
-      cache.next_retry = None;
-
-      if let Some(url) = art_attempt(properties, &label) {
-        cache.url = Some(url.clone());
-        return Some(url);
-      }
-      let now = Instant::now();
-      cache.retry_since = Some(now);
-      cache.next_retry = Some(now + ART_RETRY_INTERVAL);
-      return None;
-    }
-
-    if let Some(url) = &cache.url {
-      return Some(url.clone());
-    }
-    if !playing {
-      return None;
-    }
-
-    let now = Instant::now();
-    let since = *cache.retry_since.get_or_insert(now);
-    if now.duration_since(since) >= ART_RETRY_WINDOW {
-      return None;
-    }
-    if cache.next_retry.is_some_and(|at| now < at) {
-      return None;
-    }
-    cache.next_retry = Some(now + ART_RETRY_INTERVAL);
-
-    let fetched = match session
-      .TryGetMediaPropertiesAsync()
-      .and_then(|operation| operation.join())
-    {
-      Ok(properties) => properties,
-      Err(err) => {
-        if debug_enabled() {
-          log::info!("media: art {label}: refetch failed ({err}) result=null");
-        }
-        return None;
-      }
-    };
-
-    match art_attempt(&fetched, &label) {
-      Some(url) => {
-        cache.url = Some(url.clone());
-        cache.next_retry = None;
-        Some(url)
-      }
-      None => None,
-    }
-  }
-
-  /// One art read. Under `FLOAT_DEBUG` it logs whether `Thumbnail()` was
-  /// present, whether the stream opened, its byte length and content type, the
-  /// sniffed format, and the resulting data URL's first 40 characters + length.
-  fn art_attempt(
-    properties: &GlobalSystemMediaTransportControlsSessionMediaProperties,
-    label: &str,
-  ) -> Option<String> {
-    let debug = debug_enabled();
-
-    let reference = match properties.Thumbnail() {
-      Ok(reference) => {
-        if debug {
-          log::info!("media: art {label}: thumbnail=true");
-        }
-        reference
-      }
-      Err(_) => {
-        if debug {
-          log::info!("media: art {label}: thumbnail=false result=null");
-        }
-        return None;
-      }
-    };
-
-    let stream = match reference
-      .OpenReadAsync()
-      .and_then(|operation| operation.join())
-    {
-      Ok(stream) => {
-        if debug {
-          log::info!("media: art {label}: opened=true");
-        }
-        stream
-      }
-      Err(err) => {
-        if debug {
-          log::info!("media: art {label}: opened=false ({err}) result=null");
-        }
-        return None;
-      }
-    };
-
-    let size = stream.Size().unwrap_or(0);
-    let content_type = stream
-      .ContentType()
-      .map(|value| value.to_string())
-      .unwrap_or_default();
-    if debug {
-      log::info!("media: art {label}: bytes={size} contentType={content_type}");
-    }
-    if size == 0 {
-      if debug {
-        log::info!("media: art {label}: result=null (empty stream)");
-      }
-      return None;
-    }
-
-    let input = match stream.GetInputStreamAt(0) {
-      Ok(input) => input,
-      Err(err) => {
-        if debug {
-          log::info!("media: art {label}: input failed ({err}) result=null");
-        }
-        return None;
-      }
-    };
-    let reader = match DataReader::CreateDataReader(&input) {
-      Ok(reader) => reader,
-      Err(err) => {
-        if debug {
-          log::info!("media: art {label}: reader failed ({err}) result=null");
-        }
-        return None;
-      }
-    };
-    let loaded = match reader
-      .LoadAsync(size as u32)
-      .and_then(|operation| operation.join())
-    {
-      Ok(loaded) => loaded,
-      Err(err) => {
-        if debug {
-          log::info!("media: art {label}: read failed ({err}) result=null");
-        }
-        return None;
-      }
-    };
-    if loaded == 0 {
-      if debug {
-        log::info!("media: art {label}: result=null (empty read)");
-      }
-      return None;
-    }
-
-    let mut bytes = vec![0u8; loaded as usize];
-    if let Err(err) = reader.ReadBytes(&mut bytes) {
-      if debug {
-        log::info!("media: art {label}: ReadBytes failed ({err}) result=null");
-      }
-      return None;
-    }
-
-    let length = loaded as u64;
-    let format = sniff_art_format(&bytes);
-    if debug {
-      log::info!(
-        "media: art {label}: sniffed={} contentType={content_type}",
-        format.map(ArtFormat::mime).unwrap_or("unknown")
-      );
-    }
-
-    // MIME comes from the magic bytes, never from SMTC's ContentType(). Native
-    // PNG/JPEG go through unchanged (unless oversized); every other recognised
-    // format is re-encoded as a 256 px JPEG; unrecognised bytes are decoded and
-    // re-encoded as PNG, or dropped when they are not a decodable image.
-    let prepared: Option<(Vec<u8>, &'static str)> = match format {
-      Some(fmt) if fmt.is_native() => {
-        if length > ART_DOWNSCALE_BYTES {
-          match downscale_jpeg(&bytes) {
-            Some(jpeg) => Some((jpeg, "image/jpeg")),
-            None if length < ART_MAX_ORIGINAL_BYTES => {
-              if debug {
-                log::info!("media: art {label}: downscale=failed bytes={length} using original");
-              }
-              Some((bytes, fmt.mime()))
-            }
-            None => {
-              if debug {
-                log::info!(
-                  "media: art {label}: downscale=failed bytes={length} too large result=null"
-                );
-              }
-              None
-            }
-          }
-        } else {
-          Some((bytes, fmt.mime()))
-        }
-      }
-      Some(_) => match downscale_jpeg(&bytes) {
-        Some(jpeg) => Some((jpeg, "image/jpeg")),
-        None => {
-          if debug {
-            log::info!("media: art {label}: jpeg re-encode failed result=null");
-          }
-          None
-        }
-      },
-      None => match reencode_png(&bytes) {
-        Some(png) => Some((png, "image/png")),
-        None => {
-          if debug {
-            log::info!("media: art {label}: unrecognised bytes undecodable result=null");
-          }
-          None
-        }
-      },
-    };
-
-    let Some((output, mime)) = prepared else {
-      return None;
-    };
-
-    let url = art_data_url(mime, &output);
-    if debug {
-      let preview: String = url.chars().take(40).collect();
-      log::info!(
-        "media: art {label}: data-url length={} head={preview}",
-        url.len()
-      );
-    }
-    Some(url)
-  }
 }
 
 #[cfg(test)]
@@ -1703,6 +2414,1559 @@ mod tests {
     assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
   }
 
+  struct FakeStream {
+    size: Result<u64, String>,
+    content_type: String,
+    chunks: std::collections::VecDeque<Result<Vec<u8>, String>>,
+  }
+
+  impl FakeStream {
+    fn of(bytes: &[u8]) -> Self {
+      Self {
+        size: Ok(bytes.len() as u64),
+        content_type: "image/png".into(),
+        chunks: std::collections::VecDeque::from([Ok(bytes.to_vec())]),
+      }
+    }
+  }
+
+  #[derive(Default)]
+  struct FakeIo {
+    initial_properties: Option<Result<(), String>>,
+    refetched_properties: std::collections::VecDeque<Result<(), String>>,
+    thumbnails: std::collections::VecDeque<Result<(), String>>,
+    opens: std::collections::VecDeque<Result<FakeStream, String>>,
+    probes: std::collections::VecDeque<Result<bool, String>>,
+    signature_probes: std::collections::VecDeque<Result<Option<ArtSignature>, String>>,
+    property_fetches: usize,
+    fresh_property_fetches: usize,
+    open_calls: usize,
+    read_calls: usize,
+    probe_calls: usize,
+    signature_probe_calls: usize,
+    last_probe_prefer_initial: Option<bool>,
+    last_signature_probe_prefer_initial: Option<bool>,
+  }
+
+  impl ArtIo for FakeIo {
+    type Properties = ();
+    type Thumbnail = ();
+    type Stream = FakeStream;
+
+    fn fetch_properties(&mut self, prefer_initial: bool) -> Result<(), String> {
+      self.property_fetches += 1;
+      if prefer_initial {
+        if let Some(result) = self.initial_properties.take() {
+          return result;
+        }
+      }
+      self.fresh_property_fetches += 1;
+      self
+        .refetched_properties
+        .pop_front()
+        .unwrap_or_else(|| Err("no scripted fresh properties".into()))
+    }
+
+    fn thumbnail(&mut self, _properties: &()) -> Result<(), String> {
+      self
+        .thumbnails
+        .pop_front()
+        .unwrap_or_else(|| Err("no scripted thumbnail".into()))
+    }
+
+    fn open_stream(&mut self, _thumbnail: ()) -> Result<FakeStream, String> {
+      self.open_calls += 1;
+      self
+        .opens
+        .pop_front()
+        .unwrap_or_else(|| Err("no scripted stream".into()))
+    }
+
+    fn stream_size(&self, stream: &FakeStream) -> Result<u64, String> {
+      stream.size.clone()
+    }
+
+    fn content_type(&self, stream: &FakeStream) -> String {
+      stream.content_type.clone()
+    }
+
+    fn read_chunk(&mut self, stream: &mut FakeStream, _max_bytes: u32) -> Result<Vec<u8>, String> {
+      self.read_calls += 1;
+      match stream.chunks.pop_front() {
+        Some(result) => result,
+        None => Ok(Vec::new()),
+      }
+    }
+
+    fn probe_art_signature(
+      &mut self,
+      prefer_initial: bool,
+    ) -> Result<Option<ArtSignature>, String> {
+      self.signature_probe_calls += 1;
+      self.last_signature_probe_prefer_initial = Some(prefer_initial);
+      self.signature_probes.pop_front().unwrap_or(Ok(None))
+    }
+
+    fn probe_thumbnail(&mut self, prefer_initial: bool) -> Result<bool, String> {
+      self.probe_calls += 1;
+      self.last_probe_prefer_initial = Some(prefer_initial);
+      self.probes.pop_front().unwrap_or(Ok(false))
+    }
+  }
+
+  fn art_key(session: &str, title: &str) -> ArtKey {
+    ArtKey {
+      session: session.to_string(),
+      title: title.to_string(),
+      artist: "Artist".to_string(),
+      album: "Album".to_string(),
+    }
+  }
+
+  fn encoded_image(format: image::ImageFormat, width: u32, height: u32) -> Vec<u8> {
+    let source = image::RgbImage::from_fn(width, height, |x, y| {
+      image::Rgb([(x % 256) as u8, (y % 256) as u8, 96])
+    });
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(source)
+      .write_to(&mut std::io::Cursor::new(&mut bytes), format)
+      .expect("encode test image");
+    bytes
+  }
+
+  fn png_art() -> Vec<u8> {
+    encoded_image(image::ImageFormat::Png, 32, 16)
+  }
+
+  fn success_io(bytes: &[u8]) -> FakeIo {
+    FakeIo {
+      initial_properties: Some(Ok(())),
+      thumbnails: std::collections::VecDeque::from([Ok(())]),
+      opens: std::collections::VecDeque::from([Ok(FakeStream::of(bytes))]),
+      ..Default::default()
+    }
+  }
+
+  fn success_outcome(key: &ArtKey, bytes: &[u8]) -> ArtAttemptOutcome {
+    let mut io = success_io(bytes);
+    let outcome = art_attempt(&mut io, true, key, 1, false);
+    assert!(outcome.url.is_some());
+    outcome
+  }
+
+  #[test]
+  fn successful_thumbnail_retrieval_returns_data_url_and_caches_it() {
+    let bytes = png_art();
+    let key = art_key("apple", "Fire Fire");
+    let mut io = success_io(&bytes);
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+
+    let url = art_for(&mut io, &key, true, t0, &mut cache, false).expect("data url");
+    assert_eq!(url, art_data_url("image/png", &bytes));
+    assert_eq!(io.open_calls, 1);
+
+    let cached = art_for(
+      &mut io,
+      &key,
+      true,
+      t0 + Duration::from_secs(5),
+      &mut cache,
+      false,
+    )
+    .expect("cached data url");
+    assert_eq!(cached, url);
+    assert_eq!(io.open_calls, 1, "cached art must not reopen the stream");
+    assert_eq!(io.property_fetches, 1);
+  }
+
+  #[test]
+  fn thumbnail_missing_then_available_on_fresh_properties() {
+    let bytes = png_art();
+    let key = art_key("apple", "Saheb");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      refetched_properties: std::collections::VecDeque::from([Ok(())]),
+      thumbnails: std::collections::VecDeque::from([Err("missing".into()), Ok(())]),
+      opens: std::collections::VecDeque::from([Ok(FakeStream::of(&bytes))]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+
+    assert_eq!(art_for(&mut io, &key, true, t0, &mut cache, false), None);
+    let url = art_for(
+      &mut io,
+      &key,
+      true,
+      t0 + ART_RETRY_INTERVAL,
+      &mut cache,
+      false,
+    )
+    .expect("late art url");
+    assert_eq!(url, art_data_url("image/png", &bytes));
+    assert_eq!(io.property_fetches, 2);
+    assert_eq!(io.fresh_property_fetches, 1);
+    assert_eq!(io.open_calls, 1);
+  }
+
+  #[test]
+  fn stream_open_failure_is_retried_with_fresh_properties() {
+    let bytes = png_art();
+    let key = art_key("apple", "Fire Fire");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      refetched_properties: std::collections::VecDeque::from([Ok(())]),
+      thumbnails: std::collections::VecDeque::from([Ok(()), Ok(())]),
+      opens: std::collections::VecDeque::from([
+        Err("OpenReadAsync: transient".into()),
+        Ok(FakeStream::of(&bytes)),
+      ]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+
+    assert_eq!(art_for(&mut io, &key, true, t0, &mut cache, false), None);
+    assert_eq!(io.open_calls, 1);
+    let url = art_for(
+      &mut io,
+      &key,
+      true,
+      t0 + ART_RETRY_INTERVAL,
+      &mut cache,
+      false,
+    )
+    .expect("retry after open failure");
+    assert_eq!(url, art_data_url("image/png", &bytes));
+    assert_eq!(io.fresh_property_fetches, 1);
+    assert_eq!(io.open_calls, 2);
+  }
+
+  #[test]
+  fn empty_stream_and_empty_read_are_rejected() {
+    let key = art_key("apple", "Empty");
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      thumbnails: std::collections::VecDeque::from([Ok(())]),
+      opens: std::collections::VecDeque::from([Ok(FakeStream {
+        size: Ok(0),
+        content_type: "image/jpeg".into(),
+        chunks: std::collections::VecDeque::new(),
+      })]),
+      ..Default::default()
+    };
+    assert_eq!(art_for(&mut io, &key, true, t0, &mut cache, false), None);
+    assert!(cache.url.is_none());
+    assert_eq!(io.read_calls, 0);
+
+    let key = art_key("apple", "Empty Read");
+    let mut cache = ArtCache::default();
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      thumbnails: std::collections::VecDeque::from([Ok(())]),
+      opens: std::collections::VecDeque::from([Ok(FakeStream {
+        size: Ok(128),
+        content_type: "image/jpeg".into(),
+        chunks: std::collections::VecDeque::new(),
+      })]),
+      ..Default::default()
+    };
+    assert_eq!(art_for(&mut io, &key, true, t0, &mut cache, false), None);
+    assert!(cache.url.is_none());
+  }
+
+  #[test]
+  fn partial_stream_chunks_are_accumulated_until_expected_size() {
+    let bytes = png_art();
+    let key = art_key("apple", "Partial");
+    let first = bytes[..1].to_vec();
+    let second = bytes[1..8].to_vec();
+    let rest = bytes[8..].to_vec();
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      thumbnails: std::collections::VecDeque::from([Ok(())]),
+      opens: std::collections::VecDeque::from([Ok(FakeStream {
+        size: Ok(bytes.len() as u64),
+        content_type: "image/png".into(),
+        chunks: std::collections::VecDeque::from([
+          Ok(first),
+          Ok(second),
+          Ok(rest),
+          Ok(Vec::new()),
+        ]),
+      })]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let url = art_for(&mut io, &key, true, Instant::now(), &mut cache, false)
+      .expect("partial chunks should form full image");
+    assert_eq!(url, art_data_url("image/png", &bytes));
+    assert_eq!(io.read_calls, 3);
+  }
+
+  #[test]
+  fn truncated_stream_is_rejected_and_not_cached() {
+    let bytes = png_art();
+    let key = art_key("apple", "Truncated");
+    let partial = bytes[..bytes.len() / 2].to_vec();
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      thumbnails: std::collections::VecDeque::from([Ok(())]),
+      opens: std::collections::VecDeque::from([Ok(FakeStream {
+        size: Ok(bytes.len() as u64),
+        content_type: "image/png".into(),
+        chunks: std::collections::VecDeque::from([Ok(partial)]),
+      })]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    assert_eq!(
+      art_for(&mut io, &key, true, Instant::now(), &mut cache, false),
+      None
+    );
+    assert!(cache.url.is_none());
+    assert!(cache.last_thumbnail_present == Some(true));
+  }
+
+  #[test]
+  fn oversized_stream_size_is_rejected_before_reading() {
+    let key = art_key("apple", "Oversized");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      thumbnails: std::collections::VecDeque::from([Ok(())]),
+      opens: std::collections::VecDeque::from([Ok(FakeStream {
+        size: Ok(ART_MAX_STREAM_BYTES + 1),
+        content_type: "image/jpeg".into(),
+        chunks: std::collections::VecDeque::new(),
+      })]),
+      ..Default::default()
+    };
+    let outcome = art_attempt(&mut io, true, &key, 1, false);
+    assert_eq!(io.read_calls, 0);
+    assert!(outcome.url.is_none());
+    let line = outcome.diagnostic_line(&key);
+    assert!(
+      line.contains("stream-too-large expected=16777217 limit=16777216"),
+      "unexpected diagnostic: {line}"
+    );
+    assert!(line.contains("result=null"));
+  }
+
+  #[test]
+  fn invalid_image_data_is_rejected_including_bad_native_header() {
+    let t0 = Instant::now();
+    for (title, bytes) in [
+      ("Garbage", b"not an image at all".to_vec()),
+      ("Bad JPEG", vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x00]),
+      ("Bad PNG", vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00]),
+    ] {
+      let key = art_key("apple", title);
+      let mut io = FakeIo {
+        initial_properties: Some(Ok(())),
+        thumbnails: std::collections::VecDeque::from([Ok(())]),
+        opens: std::collections::VecDeque::from([Ok(FakeStream::of(&bytes))]),
+        ..Default::default()
+      };
+      let mut cache = ArtCache::default();
+      assert_eq!(
+        art_for(&mut io, &key, true, t0, &mut cache, false),
+        None,
+        "{title} should be rejected"
+      );
+      assert!(cache.url.is_none(), "{title} must not be cached");
+    }
+  }
+
+  #[test]
+  fn valid_supported_formats_are_normalised_to_safe_data_urls() {
+    let png = png_art();
+    let jpeg = downscale_jpeg(&png).expect("jpeg fixture");
+    let gif = encoded_image(image::ImageFormat::Gif, 32, 16);
+    let bmp = encoded_image(image::ImageFormat::Bmp, 32, 16);
+    let webp = encoded_image(image::ImageFormat::WebP, 32, 16);
+    let cases = [
+      ("PNG", png, "data:image/png;base64,"),
+      ("JPEG", jpeg, "data:image/jpeg;base64,"),
+      ("GIF", gif, "data:image/jpeg;base64,"),
+      ("BMP", bmp, "data:image/jpeg;base64,"),
+      ("WebP", webp, "data:image/jpeg;base64,"),
+    ];
+
+    for (title, bytes, prefix) in cases {
+      let key = art_key("apple", title);
+      let mut io = success_io(&bytes);
+      let mut cache = ArtCache::default();
+      let url = art_for(&mut io, &key, true, Instant::now(), &mut cache, false)
+        .unwrap_or_else(|| panic!("{title} should produce art"));
+      assert!(url.starts_with(prefix), "{title} got {url:.40}");
+    }
+  }
+
+  #[test]
+  fn properties_refetch_failure_is_retried_then_recovers() {
+    let bytes = png_art();
+    let key = art_key("apple", "Properties");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      refetched_properties: std::collections::VecDeque::from([
+        Err("properties unavailable".into()),
+        Ok(()),
+      ]),
+      thumbnails: std::collections::VecDeque::from([Err("missing".into()), Ok(())]),
+      opens: std::collections::VecDeque::from([Ok(FakeStream::of(&bytes))]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+    assert_eq!(art_for(&mut io, &key, true, t0, &mut cache, false), None);
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        true,
+        t0 + ART_RETRY_INTERVAL,
+        &mut cache,
+        false
+      ),
+      None
+    );
+    let url = art_for(
+      &mut io,
+      &key,
+      true,
+      t0 + ART_RETRY_INTERVAL * 2,
+      &mut cache,
+      false,
+    )
+    .expect("third attempt recovers");
+    assert_eq!(url, art_data_url("image/png", &bytes));
+    assert_eq!(io.fresh_property_fetches, 2);
+    assert_eq!(io.open_calls, 1);
+  }
+
+  #[test]
+  fn paused_time_does_not_expire_the_retry_window() {
+    let bytes = png_art();
+    let key = art_key("apple", "Paused");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      refetched_properties: std::collections::VecDeque::from([Ok(())]),
+      thumbnails: std::collections::VecDeque::from([Err("missing".into()), Ok(())]),
+      opens: std::collections::VecDeque::from([Ok(FakeStream::of(&bytes))]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+    assert_eq!(art_for(&mut io, &key, false, t0, &mut cache, false), None);
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        false,
+        t0 + Duration::from_secs(120),
+        &mut cache,
+        false
+      ),
+      None
+    );
+    assert_eq!(io.fresh_property_fetches, 0);
+
+    let url = art_for(
+      &mut io,
+      &key,
+      true,
+      t0 + Duration::from_secs(121),
+      &mut cache,
+      false,
+    )
+    .expect("playback resume should retry");
+    assert_eq!(url, art_data_url("image/png", &bytes));
+    assert_eq!(io.fresh_property_fetches, 1);
+  }
+
+  #[test]
+  fn unpolled_pause_gap_before_resume_does_not_burn_the_retry_window() {
+    let bytes = png_art();
+    let key = art_key("apple", "Paused Gap");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      refetched_properties: std::collections::VecDeque::from([Ok(())]),
+      thumbnails: std::collections::VecDeque::from([Err("missing".into()), Ok(())]),
+      opens: std::collections::VecDeque::from([Ok(FakeStream::of(&bytes))]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+    assert_eq!(art_for(&mut io, &key, false, t0, &mut cache, false), None);
+
+    // No snapshots are read during the two-minute pause. The resume call must
+    // not count that gap as active playback and exhaust the window.
+    let url = art_for(
+      &mut io,
+      &key,
+      true,
+      t0 + Duration::from_secs(120),
+      &mut cache,
+      false,
+    )
+    .expect("resume should still retry");
+    assert_eq!(url, art_data_url("image/png", &bytes));
+    assert_eq!(cache.attempts, 2);
+    assert!(!cache.exhausted);
+  }
+
+  #[test]
+  fn retries_terminate_after_active_playback_window() {
+    let key = art_key("apple", "Missing Art");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      refetched_properties: (0..40).map(|_| Ok(())).collect(),
+      thumbnails: (0..40).map(|_| Err("missing".into())).collect(),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+    assert_eq!(art_for(&mut io, &key, true, t0, &mut cache, false), None);
+
+    for second in 1..=30 {
+      assert_eq!(
+        art_for(
+          &mut io,
+          &key,
+          true,
+          t0 + Duration::from_secs(second),
+          &mut cache,
+          false
+        ),
+        None
+      );
+    }
+    assert!(cache.exhausted);
+    assert_eq!(cache.attempts, 15, "initial attempt + 14 timed retries");
+    assert_eq!(io.fresh_property_fetches, 14);
+    let stale_fetches = io.fresh_property_fetches;
+    let probes_before = io.probe_calls;
+    for second in 31..=40 {
+      assert_eq!(
+        art_for(
+          &mut io,
+          &key,
+          true,
+          t0 + Duration::from_secs(second),
+          &mut cache,
+          false
+        ),
+        None
+      );
+    }
+    assert_eq!(io.fresh_property_fetches, stale_fetches);
+    assert!(io.probe_calls > probes_before, "exhausted state uses cheap probes");
+    assert_eq!(io.last_probe_prefer_initial, Some(true));
+  }
+
+  #[test]
+  fn exhausted_retry_window_reopens_once_when_thumbnail_appears_late() {
+    let bytes = png_art();
+    let key = art_key("apple", "Late Art");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      refetched_properties: (0..20).map(|_| Ok(())).collect(),
+      // Initial attempt + 14 timed retries consume these 15 missing refs.
+      thumbnails: (0..15).map(|_| Err("missing".into())).collect(),
+      opens: std::collections::VecDeque::from([Ok(FakeStream::of(&bytes))]),
+      probes: std::collections::VecDeque::from([Ok(false), Ok(true)]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+    assert_eq!(art_for(&mut io, &key, true, t0, &mut cache, false), None);
+    for second in 1..=15 {
+      assert_eq!(
+        art_for(
+          &mut io,
+          &key,
+          true,
+          t0 + Duration::from_secs(second),
+          &mut cache,
+          false
+        ),
+        None
+      );
+      if cache.exhausted {
+        break;
+      }
+    }
+    assert!(cache.exhausted);
+    assert_eq!(cache.attempts, 15);
+    assert_eq!(io.probe_calls, 1, "exhaustion poll uses a cheap presence probe");
+
+    // The thumbnail ref starts existing later; that new presence earns one
+    // stream attempt using freshly fetched properties.
+    io.thumbnails.push_back(Ok(()));
+    let url = art_for(
+      &mut io,
+      &key,
+      true,
+      t0 + Duration::from_secs(16),
+      &mut cache,
+      false,
+    );
+    assert_eq!(url, Some(art_data_url("image/png", &bytes)));
+    assert_eq!(cache.attempts, 16);
+    assert_eq!(io.probe_calls, 2);
+    assert_eq!(io.open_calls, 1);
+
+    // Once cached, later snapshots reuse the URL without probing or opening.
+    let cached = art_for(
+      &mut io,
+      &key,
+      true,
+      t0 + Duration::from_secs(17),
+      &mut cache,
+      false,
+    );
+    assert_eq!(cached, Some(art_data_url("image/png", &bytes)));
+    assert_eq!(io.probe_calls, 2);
+    assert_eq!(io.open_calls, 1);
+  }
+
+  #[test]
+  fn late_probe_does_not_spin_when_fresh_properties_fail() {
+    let key = art_key("apple", "Late Failure");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      refetched_properties: (0..14)
+        .map(|_| Ok(()))
+        .chain(std::iter::once(Err("fresh properties failed".into())))
+        .collect(),
+      thumbnails: (0..15).map(|_| Err("missing".into())).collect(),
+      probes: std::collections::VecDeque::from([Ok(false), Ok(true), Ok(true)]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+    assert_eq!(art_for(&mut io, &key, true, t0, &mut cache, false), None);
+    for second in 1..=15 {
+      assert_eq!(
+        art_for(
+          &mut io,
+          &key,
+          true,
+          t0 + Duration::from_secs(second),
+          &mut cache,
+          false
+        ),
+        None
+      );
+      if cache.exhausted {
+        break;
+      }
+    }
+    assert!(cache.exhausted);
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        true,
+        t0 + Duration::from_secs(16),
+        &mut cache,
+        false
+      ),
+      None
+    );
+    assert_eq!(cache.attempts, 16);
+    assert_eq!(io.probe_calls, 2);
+    assert_eq!(io.fresh_property_fetches, 15);
+
+    // The probe still sees a thumbnail ref, but the failed fresh-properties
+    // fetch must not erase that knowledge and cause an attempt every poll.
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        true,
+        t0 + Duration::from_secs(17),
+        &mut cache,
+        false
+      ),
+      None
+    );
+    assert_eq!(cache.attempts, 16);
+    assert_eq!(io.probe_calls, 3);
+    assert_eq!(io.fresh_property_fetches, 15);
+  }
+
+  #[test]
+  fn resumed_playback_retries_an_exhausted_transient_failure_once() {
+    let bytes = png_art();
+    let key = art_key("apple", "Transient");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      refetched_properties: (0..15).map(|_| Ok(())).collect(),
+      thumbnails: (0..16).map(|_| Ok(())).collect(),
+      opens: (0..15)
+        .map(|_| Err("OpenReadAsync: busy".into()))
+        .chain(std::iter::once(Ok(FakeStream::of(&bytes))))
+        .collect(),
+      probes: std::collections::VecDeque::from([Ok(true), Ok(true)]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+    assert_eq!(art_for(&mut io, &key, true, t0, &mut cache, false), None);
+    for second in 1..=15 {
+      assert_eq!(
+        art_for(
+          &mut io,
+          &key,
+          true,
+          t0 + Duration::from_secs(second),
+          &mut cache,
+          false
+        ),
+        None
+      );
+      if cache.exhausted {
+        break;
+      }
+    }
+    assert!(cache.exhausted);
+    assert_eq!(cache.attempts, 15);
+    assert_eq!(io.open_calls, 15);
+    assert_eq!(io.probe_calls, 1);
+
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        false,
+        t0 + Duration::from_secs(16),
+        &mut cache,
+        false
+      ),
+      None
+    );
+    let url = art_for(
+      &mut io,
+      &key,
+      true,
+      t0 + Duration::from_secs(17),
+      &mut cache,
+      false,
+    )
+    .expect("resume grants a bounded retry");
+    assert_eq!(url, art_data_url("image/png", &bytes));
+    assert_eq!(cache.attempts, 16);
+    assert_eq!(io.open_calls, 16);
+    assert_eq!(io.probe_calls, 2);
+
+    let cached = art_for(
+      &mut io,
+      &key,
+      true,
+      t0 + Duration::from_secs(18),
+      &mut cache,
+      false,
+    );
+    assert_eq!(cached, Some(art_data_url("image/png", &bytes)));
+    assert_eq!(io.probe_calls, 2);
+  }
+
+  #[test]
+  fn resumed_playback_failure_consumes_the_one_recovery_attempt() {
+    let key = art_key("apple", "Still Busy");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      refetched_properties: (0..30).map(|_| Ok(())).collect(),
+      thumbnails: (0..30).map(|_| Ok(())).collect(),
+      opens: (0..30)
+        .map(|_| Err("OpenReadAsync: busy".into()))
+        .collect(),
+      probes: (0..5).map(|_| Ok(true)).collect(),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+    assert_eq!(art_for(&mut io, &key, true, t0, &mut cache, false), None);
+    for second in 1..=15 {
+      assert_eq!(
+        art_for(
+          &mut io,
+          &key,
+          true,
+          t0 + Duration::from_secs(second),
+          &mut cache,
+          false
+        ),
+        None
+      );
+      if cache.exhausted {
+        break;
+      }
+    }
+    assert!(cache.exhausted);
+    assert_eq!(cache.attempts, 15);
+
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        false,
+        t0 + Duration::from_secs(16),
+        &mut cache,
+        false
+      ),
+      None
+    );
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        true,
+        t0 + Duration::from_secs(17),
+        &mut cache,
+        false
+      ),
+      None
+    );
+    assert_eq!(cache.attempts, 16);
+
+    // A second pause/resume does not grant another retry for the same track.
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        false,
+        t0 + Duration::from_secs(18),
+        &mut cache,
+        false
+      ),
+      None
+    );
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        true,
+        t0 + Duration::from_secs(19),
+        &mut cache,
+        false
+      ),
+      None
+    );
+    assert_eq!(cache.attempts, 16);
+    assert_eq!(io.open_calls, 16);
+  }
+
+  #[test]
+  fn resumed_playback_does_not_retry_permanent_invalid_art() {
+    let key = art_key("apple", "Corrupt");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      refetched_properties: (0..20).map(|_| Ok(())).collect(),
+      thumbnails: (0..20).map(|_| Ok(())).collect(),
+      opens: (0..20)
+        .map(|_| Ok(FakeStream::of(b"not an image")))
+        .collect(),
+      probes: std::collections::VecDeque::from([Ok(true), Ok(true)]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+    assert_eq!(art_for(&mut io, &key, true, t0, &mut cache, false), None);
+    for second in 1..=15 {
+      assert_eq!(
+        art_for(
+          &mut io,
+          &key,
+          true,
+          t0 + Duration::from_secs(second),
+          &mut cache,
+          false
+        ),
+        None
+      );
+      if cache.exhausted {
+        break;
+      }
+    }
+    assert!(cache.exhausted);
+    assert_eq!(cache.attempts, 15);
+    assert!(!cache.last_retryable);
+
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        false,
+        t0 + Duration::from_secs(16),
+        &mut cache,
+        false
+      ),
+      None
+    );
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        true,
+        t0 + Duration::from_secs(17),
+        &mut cache,
+        false
+      ),
+      None
+    );
+    assert_eq!(cache.attempts, 15);
+    assert_eq!(io.open_calls, 15);
+  }
+
+  #[test]
+  fn diagnostics_are_structured_and_never_log_image_bytes() {
+    let bytes = png_art();
+    let key = art_key("apple", "Diagnostic Song");
+    let mut io = success_io(&bytes);
+    let outcome = art_attempt(&mut io, true, &key, 3, false);
+    let line = outcome.diagnostic_line(&key);
+    for field in [
+      "media: art",
+      "session=\"apple\"",
+      "title=\"Diagnostic Song\"",
+      "artist=\"Artist\"",
+      "key=\"Diagnostic Song|Artist|Album\"",
+      "retry=3",
+      "properties_ok=true",
+      "thumbnail=true",
+      "opened=true",
+      "expected_bytes=",
+      "read_bytes=",
+      "sniffed=\"image/png\"",
+      "conversion=",
+      "data-url-len=",
+      "result=ok",
+      "reason=\"\"",
+    ] {
+      assert!(line.contains(field), "missing {field:?} in {line}");
+    }
+    assert!(!line.contains("data:image"));
+    assert!(!line.contains("base64"));
+    assert!(!line.contains(&base64_encode(&bytes)));
+
+    let bad_key = art_key("apple", "Broken");
+    let mut bad_io = FakeIo {
+      initial_properties: Some(Ok(())),
+      thumbnails: std::collections::VecDeque::from([Ok(())]),
+      opens: std::collections::VecDeque::from([Ok(FakeStream::of(b"not an image"))]),
+      ..Default::default()
+    };
+    let failed = art_attempt(&mut bad_io, true, &bad_key, 2, false);
+    let failed_line = failed.diagnostic_line(&bad_key);
+    assert!(failed_line.contains("retry=2"));
+    assert!(failed_line.contains("result=null"));
+    assert!(failed_line.contains("reason=\"unrecognised-bytes-undecodable bytes=12\""));
+
+    let stale = failed.stale_line(&bad_key, "track-or-session-changed");
+    assert!(stale.starts_with("media: art "));
+    assert!(stale.contains("discarded=true"));
+    assert!(stale.contains("discard_reason=\"track-or-session-changed\""));
+    assert!(stale.contains("result=null"));
+  }
+
+  #[test]
+  fn stale_track_result_is_discarded_after_new_track_starts() {
+    let bytes = png_art();
+    let key_a = art_key("apple", "Track A");
+    let key_b = art_key("apple", "Track B");
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+    let gen_a = cache.activate(&key_a, t0, true);
+    let gen_b = cache.activate(&key_b, t0, true);
+    assert_ne!(gen_a, gen_b);
+
+    let outcome_a = success_outcome(&key_a, &bytes);
+    assert_eq!(
+      cache.apply_attempt(&key_a, gen_a, &outcome_a, false),
+      None
+    );
+    assert_eq!(cache.key.as_ref(), Some(&key_b));
+    assert!(cache.url.is_none(), "stale art must not attach to Track B");
+
+    let outcome_b = success_outcome(&key_b, &bytes);
+    let result_b = cache.apply_attempt(&key_b, gen_b, &outcome_b, false);
+    assert_eq!(result_b, outcome_b.url);
+    assert_eq!(cache.url, outcome_b.url);
+  }
+
+  #[test]
+  fn session_change_discards_inflight_result_and_resets_cache() {
+    let bytes_a = png_art();
+    let bytes_b = encoded_image(image::ImageFormat::Png, 16, 16);
+    let key_a = art_key("apple#0", "Same Song");
+    let key_b = art_key("apple#1", "Same Song");
+    assert_ne!(key_a, key_b);
+
+    let mut cache = ArtCache::default();
+    let mut io_a = success_io(&bytes_a);
+    let url_a = art_for(&mut io_a, &key_a, true, Instant::now(), &mut cache, false)
+      .expect("session A art");
+    assert_eq!(url_a, art_data_url("image/png", &bytes_a));
+
+    // An in-flight result from session A arriving after session B begins is
+    // discarded even though title/artist/album match.
+    let stale = success_outcome(&key_a, &bytes_a);
+    let gen_a = cache.generation;
+    let mut io_b = success_io(&bytes_b);
+    let url_b = art_for(&mut io_b, &key_b, true, Instant::now(), &mut cache, false)
+      .expect("session B art");
+    assert_eq!(url_b, art_data_url("image/png", &bytes_b));
+    assert_eq!(cache.apply_attempt(&key_a, gen_a, &stale, false), None);
+    assert_eq!(cache.url.as_deref(), Some(url_b.as_str()));
+    assert_eq!(io_b.open_calls, 1);
+  }
+
+  #[test]
+  fn cache_invalidates_on_track_change_and_refetches() {
+    let bytes_a = png_art();
+    let bytes_b = encoded_image(image::ImageFormat::Png, 16, 16);
+    let key_a = art_key("apple", "Track A");
+    let key_b = art_key("apple", "Track B");
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+
+    let mut io_a = success_io(&bytes_a);
+    let url_a = art_for(&mut io_a, &key_a, true, t0, &mut cache, false).unwrap();
+    let mut io_b = success_io(&bytes_b);
+    let url_b = art_for(&mut io_b, &key_b, true, t0, &mut cache, false).unwrap();
+    assert_ne!(url_a, url_b);
+    assert_eq!(io_b.open_calls, 1);
+
+    let mut io_a_again = success_io(&bytes_a);
+    let url_a_again = art_for(&mut io_a_again, &key_a, true, t0, &mut cache, false).unwrap();
+    assert_eq!(url_a_again, url_a);
+    assert_eq!(io_a_again.open_calls, 1, "switching back must refetch");
+  }
+
+  fn snapshot_for_art(key: &ArtKey, art_data_url: Option<String>) -> MediaSnapshot {
+    let mut snapshot = base_snapshot();
+    snapshot.title = key.title.clone();
+    snapshot.artist = key.artist.clone();
+    snapshot.album_title = if key.album.is_empty() {
+      None
+    } else {
+      Some(key.album.clone())
+    };
+    snapshot.art_data_url = art_data_url;
+    snapshot
+  }
+
+  fn fake_stream_with_type(bytes: &[u8], content_type: &str) -> FakeStream {
+    FakeStream {
+      size: Ok(bytes.len() as u64),
+      content_type: content_type.to_string(),
+      chunks: std::collections::VecDeque::from([Ok(bytes.to_vec())]),
+    }
+  }
+
+  fn signature_of(bytes: &[u8], content_type: &str) -> ArtSignature {
+    ArtSignature {
+      expected_bytes: bytes.len() as u64,
+      content_type: content_type.to_string(),
+    }
+  }
+
+  #[test]
+  fn regression_a_delayed_initial_thumbnail_retries_then_emits_art_without_metadata_change() {
+    let bytes = png_art();
+    let key = art_key("apple", "Delayed Initial");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      refetched_properties: std::collections::VecDeque::from([Ok(()), Ok(())]),
+      thumbnails: std::collections::VecDeque::from([
+        Err("thumbnail not ready".into()),
+        Err("still missing".into()),
+        Ok(()),
+      ]),
+      opens: std::collections::VecDeque::from([Ok(FakeStream::of(&bytes))]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+
+    let first_art = art_for(&mut io, &key, true, t0, &mut cache, false);
+    assert_eq!(first_art, None);
+    assert_eq!(cache.attempts, 1);
+    assert_eq!(cache.next_retry, Some(t0 + ART_RETRY_INTERVAL));
+    let first = snapshot_for_art(&key, first_art);
+    let mut last = LastState::Uninitialized;
+    assert!(last.changed(&Some(first.clone()), 10, false));
+    last = LastState::Session(first.clone());
+
+    // Before the scheduled retry: no properties refetch or stream open.
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        true,
+        t0 + Duration::from_millis(400),
+        &mut cache,
+        false
+      ),
+      None
+    );
+    assert_eq!(io.fresh_property_fetches, 0);
+    assert_eq!(io.open_calls, 0);
+
+    // Retry #1 still sees no thumbnail; retry #2 reveals the real thumbnail.
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        true,
+        t0 + ART_RETRY_INTERVAL,
+        &mut cache,
+        false
+      ),
+      None
+    );
+    assert_eq!(cache.attempts, 2);
+    assert_eq!(io.fresh_property_fetches, 1);
+
+    let art = art_for(
+      &mut io,
+      &key,
+      true,
+      t0 + 2 * ART_RETRY_INTERVAL,
+      &mut cache,
+      false,
+    )
+    .expect("delayed thumbnail should appear after scheduled retries");
+    assert_eq!(art, art_data_url("image/png", &bytes));
+    assert_eq!(cache.attempts, 3);
+    assert_eq!(io.fresh_property_fetches, 2);
+    assert_eq!(io.open_calls, 1);
+
+    let second = snapshot_for_art(&key, Some(art));
+    assert!(is_artwork_only_update(&first, &second));
+    assert!(!first.same_state(&second));
+    assert!(
+      last.changed(&Some(second.clone()), 10, false),
+      "late art for the same metadata must emit a media-state update"
+    );
+    last = LastState::Session(second.clone());
+    let mut ticked = second;
+    ticked.position_ms += 100;
+    ticked.captured_at_ms += 100;
+    assert!(!last.changed(&Some(ticked), 110, false));
+  }
+
+  #[test]
+  fn regression_b_immediate_initial_artwork_is_cached_and_unchanged_probe_does_not_refetch() {
+    let bytes = png_art();
+    let key = art_key("apple", "Immediate Art");
+    let signature = signature_of(&bytes, "image/png");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      thumbnails: std::collections::VecDeque::from([Ok(())]),
+      opens: std::collections::VecDeque::from([Ok(FakeStream::of(&bytes))]),
+      signature_probes: std::collections::VecDeque::from([
+        Ok(Some(signature.clone())),
+        Ok(Some(signature)),
+      ]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+
+    let art = art_for(&mut io, &key, true, t0, &mut cache, false).expect("immediate art");
+    let url = art_data_url("image/png", &bytes);
+    assert_eq!(art, url);
+    assert_eq!(cache.attempts, 1);
+    assert!(cache.verifying);
+    let first = snapshot_for_art(&key, Some(art.clone()));
+    let last = LastState::Session(first.clone());
+    assert!(!last.changed(&Some(first), 10, false));
+
+    // Before the verification interval: no probe or refetch.
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        true,
+        t0 + Duration::from_millis(400),
+        &mut cache,
+        false,
+      ),
+      Some(url.clone())
+    );
+    assert_eq!(io.signature_probe_calls, 0);
+    assert_eq!(io.fresh_property_fetches, 0);
+
+    // First verification probe sees the same thumbnail signature.
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        true,
+        t0 + ART_RETRY_INTERVAL,
+        &mut cache,
+        false,
+      ),
+      Some(url.clone())
+    );
+    assert_eq!(io.signature_probe_calls, 1);
+    assert_eq!(io.last_signature_probe_prefer_initial, Some(false));
+    assert_eq!(io.fresh_property_fetches, 0);
+    assert_eq!(io.open_calls, 1);
+    assert_eq!(cache.attempts, 1);
+    assert!(!last.changed(&Some(snapshot_for_art(&key, Some(url))), 10, false));
+  }
+
+  #[test]
+  fn regression_c_transient_initial_failure_retries_and_emits_artwork_only_update() {
+    let bytes = png_art();
+    let key = art_key("apple", "Transient Initial");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      refetched_properties: std::collections::VecDeque::from([Ok(())]),
+      thumbnails: std::collections::VecDeque::from([Ok(()), Ok(())]),
+      opens: std::collections::VecDeque::from([
+        Err("OpenReadAsync: busy".into()),
+        Ok(FakeStream::of(&bytes)),
+      ]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+
+    let initial_art = art_for(&mut io, &key, true, t0, &mut cache, false);
+    assert_eq!(initial_art, None);
+    let before = snapshot_for_art(&key, initial_art);
+    let last = LastState::Session(before.clone());
+
+    let art = art_for(
+      &mut io,
+      &key,
+      true,
+      t0 + ART_RETRY_INTERVAL,
+      &mut cache,
+      false,
+    )
+    .expect("transient initial stream failure should retry");
+    assert_eq!(art, art_data_url("image/png", &bytes));
+    assert_eq!(cache.attempts, 2);
+    assert_eq!(io.fresh_property_fetches, 1);
+    assert_eq!(io.open_calls, 2);
+
+    let after = snapshot_for_art(&key, Some(art));
+    assert!(is_artwork_only_update(&before, &after));
+    assert!(last.changed(&Some(after), 10, false));
+  }
+
+  #[test]
+  fn regression_c_placeholder_initial_artwork_is_replaced_when_thumbnail_signature_changes() {
+    let placeholder = png_art();
+    let real = downscale_jpeg(&placeholder).expect("real jpeg fixture");
+    let placeholder_sig = signature_of(&placeholder, "image/png");
+    let real_sig = signature_of(&real, "image/jpeg");
+    assert_ne!(placeholder_sig, real_sig);
+    let key = art_key("apple", "Apple Music Placeholder");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      refetched_properties: std::collections::VecDeque::from([Ok(())]),
+      thumbnails: std::collections::VecDeque::from([Ok(()), Ok(())]),
+      opens: std::collections::VecDeque::from([
+        Ok(FakeStream::of(&placeholder)),
+        Ok(fake_stream_with_type(&real, "image/jpeg")),
+      ]),
+      signature_probes: std::collections::VecDeque::from([
+        Ok(Some(placeholder_sig.clone())),
+        Ok(Some(real_sig.clone())),
+      ]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+
+    let initial = art_for(&mut io, &key, true, t0, &mut cache, false)
+      .expect("initial placeholder should still produce a usable image");
+    assert_eq!(initial, art_data_url("image/png", &placeholder));
+    assert_eq!(cache.attempts, 1);
+    let before = snapshot_for_art(&key, Some(initial.clone()));
+    let last = LastState::Session(before.clone());
+
+    // Same placeholder signature: cached art is kept, no refetch/open.
+    assert_eq!(
+      art_for(
+        &mut io,
+        &key,
+        true,
+        t0 + ART_RETRY_INTERVAL,
+        &mut cache,
+        false,
+      ),
+      Some(initial.clone())
+    );
+    assert_eq!(io.signature_probe_calls, 1);
+    assert_eq!(io.fresh_property_fetches, 0);
+    assert_eq!(io.open_calls, 1);
+    assert_eq!(cache.attempts, 1);
+
+    // Signature changed even though title/artist/album/playback did not.
+    let updated = art_for(
+      &mut io,
+      &key,
+      true,
+      t0 + 2 * ART_RETRY_INTERVAL,
+      &mut cache,
+      false,
+    )
+    .expect("real thumbnail should replace placeholder art");
+    let expected = art_data_url("image/jpeg", &real);
+    assert_eq!(updated, expected);
+    assert_ne!(updated, initial);
+    assert_eq!(io.signature_probe_calls, 2);
+    assert_eq!(io.fresh_property_fetches, 1);
+    assert_eq!(io.open_calls, 2);
+    assert_eq!(cache.attempts, 2);
+    assert_eq!(cache.signature.as_ref(), Some(&real_sig));
+
+    let after = snapshot_for_art(&key, Some(updated));
+    assert!(is_artwork_only_update(&before, &after));
+    assert!(last.changed(&Some(after), 10, false));
+  }
+
+  #[test]
+  fn regression_d_subsequent_track_change_fetches_new_art_immediately() {
+    let bytes_a = png_art();
+    let bytes_b = encoded_image(image::ImageFormat::Png, 16, 16);
+    let key_a = art_key("apple", "First Track");
+    let key_b = art_key("apple", "Second Track");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      // The fake's one-shot initial properties are consumed by track A.
+      refetched_properties: std::collections::VecDeque::from([Ok(())]),
+      thumbnails: std::collections::VecDeque::from([Ok(()), Ok(())]),
+      opens: std::collections::VecDeque::from([
+        Ok(FakeStream::of(&bytes_a)),
+        Ok(FakeStream::of(&bytes_b)),
+      ]),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+
+    let art_a = art_for(&mut io, &key_a, true, t0, &mut cache, false).expect("first track art");
+    assert_eq!(art_a, art_data_url("image/png", &bytes_a));
+    let art_b = art_for(
+      &mut io,
+      &key_b,
+      true,
+      t0 + Duration::from_millis(500),
+      &mut cache,
+      false,
+    )
+    .expect("second track art");
+    assert_eq!(art_b, art_data_url("image/png", &bytes_b));
+    assert_ne!(art_a, art_b);
+    assert_eq!(cache.key.as_ref(), Some(&key_b));
+    assert_eq!(cache.url.as_deref(), Some(art_b.as_str()));
+    assert_eq!(cache.attempts, 1);
+    assert_eq!(io.open_calls, 2);
+
+    let first = snapshot_for_art(&key_a, Some(art_a));
+    let second = snapshot_for_art(&key_b, Some(art_b));
+    assert!(LastState::Session(first).changed(&Some(second), 10, false));
+  }
+
+  #[test]
+  fn regression_e_session_replacement_discards_stale_delayed_artwork() {
+    let placeholder = png_art();
+    let real_a = encoded_image(image::ImageFormat::Png, 16, 16);
+    let real_b = downscale_jpeg(&placeholder).expect("session B jpeg");
+    let key_a = art_key("apple#0", "Same Song");
+    let key_b = art_key("apple#1", "Same Song");
+    assert_ne!(key_a, key_b);
+
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+    let mut io_a = FakeIo {
+      initial_properties: Some(Ok(())),
+      thumbnails: std::collections::VecDeque::from([Ok(())]),
+      opens: std::collections::VecDeque::from([Ok(FakeStream::of(&placeholder))]),
+      ..Default::default()
+    };
+    let stale_placeholder =
+      art_for(&mut io_a, &key_a, true, t0, &mut cache, false).expect("session A placeholder");
+    let gen_a = cache.generation;
+
+    // A delayed result for session A (same title/artist/album) finishes after
+    // session B has replaced it.
+    let stale_outcome = {
+      let mut io_delayed = FakeIo {
+        refetched_properties: std::collections::VecDeque::from([Ok(())]),
+        thumbnails: std::collections::VecDeque::from([Ok(())]),
+        opens: std::collections::VecDeque::from([Ok(FakeStream::of(&real_a))]),
+        ..Default::default()
+      };
+      let outcome = art_attempt(&mut io_delayed, false, &key_a, 2, false);
+      assert!(outcome.url.is_some());
+      outcome
+    };
+
+    let mut io_b = success_io(&real_b);
+    let url_b = art_for(
+      &mut io_b,
+      &key_b,
+      true,
+      t0 + Duration::from_secs(1),
+      &mut cache,
+      false,
+    )
+    .expect("session B art");
+    let gen_b = cache.generation;
+    assert_ne!(gen_a, gen_b);
+    assert_ne!(stale_placeholder, url_b);
+
+    assert_eq!(
+      cache.apply_attempt(&key_a, gen_a, &stale_outcome, false),
+      None,
+      "stale session A result must be discarded"
+    );
+    assert_eq!(cache.key.as_ref(), Some(&key_b));
+    assert_eq!(cache.url.as_deref(), Some(url_b.as_str()));
+    assert_eq!(cache.generation, gen_b);
+  }
+
+  #[test]
+  fn regression_f_no_thumbnail_ever_keeps_placeholder_stable_with_bounded_retries() {
+    let key = art_key("apple", "Never Art");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      refetched_properties: (0..30).map(|_| Ok(())).collect(),
+      thumbnails: (0..30).map(|_| Err("thumbnail missing".into())).collect(),
+      probes: (0..30).map(|_| Ok(false)).collect(),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+
+    let first_art = art_for(&mut io, &key, true, t0, &mut cache, false);
+    assert_eq!(first_art, None);
+    let first = snapshot_for_art(&key, None);
+    let mut last = LastState::Session(first);
+    for second in 1..=30u64 {
+      let art = art_for(
+        &mut io,
+        &key,
+        true,
+        t0 + Duration::from_secs(second),
+        &mut cache,
+        false,
+      );
+      assert_eq!(art, None);
+      let current = snapshot_for_art(&key, None);
+      assert!(
+        !last.changed(&Some(current.clone()), 10, false),
+        "placeholder state must stay stable at second {second}"
+      );
+      last = LastState::Session(current);
+    }
+    assert!(cache.exhausted);
+    assert_eq!(cache.attempts, 15, "initial attempt + 14 bounded retries");
+    assert_eq!(cache.retry_elapsed, ART_RETRY_WINDOW);
+    assert_eq!(cache.url, None);
+    assert_eq!(io.open_calls, 0);
+    assert!(io.probe_calls > 0, "cheap presence probes still run after exhaustion");
+    let attempts = cache.attempts;
+    let probes = io.probe_calls;
+    for second in 31..=35u64 {
+      assert_eq!(
+        art_for(
+          &mut io,
+          &key,
+          true,
+          t0 + Duration::from_secs(second),
+          &mut cache,
+          false
+        ),
+        None
+      );
+    }
+    assert_eq!(cache.attempts, attempts, "no additional stream attempts");
+    assert!(io.probe_calls > probes, "presence probe is cheap and bounded per poll");
+    assert_eq!(io.open_calls, 0);
+  }
+
+  #[test]
+  fn placeholder_artwork_verification_probes_are_bounded_when_thumbnail_never_changes() {
+    let placeholder = png_art();
+    let placeholder_sig = signature_of(&placeholder, "image/png");
+    let key = art_key("apple", "Stuck Placeholder");
+    let mut io = FakeIo {
+      initial_properties: Some(Ok(())),
+      thumbnails: std::collections::VecDeque::from([Ok(())]),
+      opens: std::collections::VecDeque::from([Ok(FakeStream::of(&placeholder))]),
+      signature_probes: (0..40)
+        .map(|_| Ok(Some(placeholder_sig.clone())))
+        .collect(),
+      ..Default::default()
+    };
+    let mut cache = ArtCache::default();
+    let t0 = Instant::now();
+    let initial = art_for(&mut io, &key, true, t0, &mut cache, false)
+      .expect("placeholder art");
+    assert_eq!(initial, art_data_url("image/png", &placeholder));
+
+    for second in 1..=30u64 {
+      assert_eq!(
+        art_for(
+          &mut io,
+          &key,
+          true,
+          t0 + Duration::from_secs(second),
+          &mut cache,
+          false
+        ),
+        Some(initial.clone())
+      );
+    }
+    assert_eq!(cache.attempts, 1);
+    assert_eq!(io.open_calls, 1);
+    assert_eq!(io.fresh_property_fetches, 0);
+    assert!(!cache.verifying);
+    assert!(
+      io.signature_probe_calls >= 1
+        && io.signature_probe_calls <= ART_RETRY_WINDOW.as_secs() as usize,
+      "verification probes must be bounded, got {}",
+      io.signature_probe_calls
+    );
+    let probes = io.signature_probe_calls;
+    for second in 31..=40u64 {
+      assert_eq!(
+        art_for(
+          &mut io,
+          &key,
+          true,
+          t0 + Duration::from_secs(second),
+          &mut cache,
+          false
+        ),
+        Some(initial.clone())
+      );
+    }
+    assert_eq!(io.signature_probe_calls, probes, "verification must stop after window");
+  }
+
+  #[test]
+  fn art_key_without_session_would_collide_but_current_key_does_not() {
+    let key_a = art_key("apple#0", "Same Song");
+    let key_b = art_key("apple#1", "Same Song");
+    assert_eq!(key_a.track_key(), key_b.track_key());
+    assert_ne!(key_a, key_b);
+  }
+
   #[test]
   fn duration_is_null_when_end_is_not_after_start() {
     assert_eq!(track_duration_ms(0, 0), None);
@@ -1790,6 +4054,29 @@ mod tests {
     let mut resized = base.clone();
     resized.duration_ms = None;
     assert!(!base.same_state(&resized));
+  }
+
+  #[test]
+  fn late_art_marks_the_snapshot_changed_without_any_metadata_change() {
+    let base = base_snapshot();
+    let mut painted = base.clone();
+    painted.art_data_url = Some("data:image/png;base64,AA==".into());
+
+    let previous = LastState::Session(base.clone());
+    assert!(
+      previous.changed(&Some(painted.clone()), 10, false),
+      "art arriving for the same track must emit a media-state update"
+    );
+    assert!(!LastState::Session(painted).changed(
+      &Some({
+        let mut same = base.clone();
+        same.art_data_url = Some("data:image/png;base64,AA==".into());
+        same.position_ms = 1_200;
+        same
+      }),
+      10,
+      false
+    ));
   }
 
   /// WinRT ticks: one second is 10_000_000 * 100 ns units.

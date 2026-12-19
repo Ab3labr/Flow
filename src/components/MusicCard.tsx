@@ -14,7 +14,11 @@ import { isMockMode } from "../services/env";
 import { logWebview } from "../services/uiService";
 import type { Track } from "../services";
 import { Equalizer } from "../live/Equalizer";
+import { extractAlbumArtPalette, type AlbumArtPalette } from "../live/albumArtPalette";
 import { PressButton } from "./TopBar";
+
+const FALLBACK_GRADIENT =
+  "radial-gradient(125% 110% at 16% 14%, rgba(18, 18, 18, 0) 0%, rgba(18, 18, 18, 0) 50%, rgba(18, 18, 18, 0) 100%)";
 
 // Whole seconds, always floored: elapsed + remaining equals the duration.
 function formatTime(seconds: number) {
@@ -121,7 +125,7 @@ export function MusicCard({
 }) {
   const reducedMotion = Boolean(useReducedMotion());
   const [menuOpen, setMenuOpen] = useState(false);
-  const [glowColor, setGlowColor] = useState<string | null>(null);
+  const [palette, setPalette] = useState<AlbumArtPalette | null>(null);
   const [artFailed, setArtFailed] = useState(false);
 
   // A new art URL gets a fresh chance to load; a failure keeps the placeholder
@@ -145,47 +149,14 @@ export function MusicCard({
     ? Math.max(0, Math.floor(totalSeconds) - Math.floor(safeProgress))
     : 0;
 
-  // Glow colour: 8x8 downscale of the album art, averaged (design note says
-  // "real: sample colors from album art").
+  // Atmospheric background palette: 16x16 downscale of the album art, cached
+  // by artDataUrl, falling back to the default dark card when unavailable.
   useEffect(() => {
     if (!track.artDataUrl) {
-      setGlowColor(null);
+      setPalette(null);
       return;
     }
-    let cancelled = false;
-    const image = new Image();
-    image.onload = () => {
-      if (cancelled) return;
-      const canvas = document.createElement("canvas");
-      canvas.width = 8;
-      canvas.height = 8;
-      const context = canvas.getContext("2d", { willReadFrequently: true });
-      if (!context) return;
-      context.drawImage(image, 0, 0, 8, 8);
-      const { data } = context.getImageData(0, 0, 8, 8);
-      let red = 0;
-      let green = 0;
-      let blue = 0;
-      let count = 0;
-      for (let index = 0; index < data.length; index += 4) {
-        if (data[index + 3] === 0) continue;
-        red += data[index];
-        green += data[index + 1];
-        blue += data[index + 2];
-        count += 1;
-      }
-      if (!count) return;
-      setGlowColor(
-        `rgb(${Math.round(red / count)}, ${Math.round(green / count)}, ${Math.round(blue / count)})`,
-      );
-    };
-    image.onerror = () => {
-      if (!cancelled) setGlowColor(null);
-    };
-    image.src = track.artDataUrl;
-    return () => {
-      cancelled = true;
-    };
+    return extractAlbumArtPalette(track.artDataUrl, setPalette);
   }, [track.artDataUrl]);
 
   return (
@@ -198,19 +169,20 @@ export function MusicCard({
       }
       className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden rounded-[14px] border border-[#1f1f1f] bg-[#121212] p-2.5"
     >
-      <AnimatePresence mode="popLayout">
-        <motion.div
-          key={`glow-${track.id}`}
-          className="pointer-events-none absolute -left-5 -top-7 h-32 w-44 opacity-[0.12] blur-[60px]"
-          style={{
-            background: glowColor ?? `linear-gradient(135deg, ${track.colors.join(", ")})`,
-          }}
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 0.12 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: reducedMotion ? 0.12 : 0.5 }}
-        />
-      </AnimatePresence>
+      <motion.div
+        data-music-background
+        data-palette-active={palette ? "true" : "false"}
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0"
+        animate={{
+          background: palette ? palette.gradient : FALLBACK_GRADIENT,
+          opacity: palette ? 1 : 0,
+        }}
+        transition={{
+          duration: reducedMotion ? 0.12 : 0.45,
+          ease: "easeOut",
+        }}
+      />
 
       <div className="relative flex min-w-0 items-start gap-3">
         <AnimatePresence mode="wait">

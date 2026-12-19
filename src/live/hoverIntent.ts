@@ -1,5 +1,7 @@
+import type { LiveActivity } from "./types.ts";
+
 /**
- * Hover intent for the open panel.
+ * Hover intent for the open panel and compact bar.
  *
  * Native window resizes can make the webview emit a pointerleave even though
  * the cursor is still over the panel, which used to start a 400 ms close and
@@ -8,6 +10,20 @@
  * outside the settled panel rect.
  */
 export const HOVER_LEAVE_GRACE_MS = 400;
+
+/**
+ * The compact bar is its own hover target: entering an expandable activity
+ * opens the shared notch unpinned even when the top-edge hot zone is off.
+ * Activities that reserve hover for inline actions or have no hover behavior
+ * keep their existing interaction.
+ */
+export function compactHoverActivity(
+  activity: LiveActivity | null,
+  compact: boolean,
+  expanded: boolean,
+): LiveActivity | null {
+  return compact && !expanded && activity?.hover === "expand" ? activity : null;
+}
 
 export type Point = { x: number; y: number };
 

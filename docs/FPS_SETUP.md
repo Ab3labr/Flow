@@ -1,11 +1,46 @@
 # FPS setup
 
-Float FPS is **optional**, off by default, and available only when both
-**Performance bar** and **Games** are enabled, with **FPS for games** on.
-It runs only while a supported foreground *game* is shown; creative applications
-and other bar metrics do not trigger it. FPS is independently controllable and
-can always be left off without losing CPU, GPU, RAM, NET, LAN, or GPU
-temperature.
+Float FPS is **optional**: the TypeScript settings default and Rust's
+serialized `DEFAULT_SETTINGS` seed set `performanceFps` to `false` (fresh
+installs start with it off), and it works only when **Performance bar**,
+**Games** detection and **FPS for games** are all enabled. **Source caveat:**
+Rust `NotchSettings::default()` currently initializes `performance_fps: true`,
+and `defaults_json_matches_frontend_defaults` does not compare
+`performanceFps`; no test asserts the default. The persisted seed/UI default
+is false, but the Rust struct default is inconsistent and is recorded as a
+known risk in `docs/FEATURES.md` / `docs/PROGRESS.md`.
+
+FPS runs only while a supported foreground *game* is shown; creative
+applications and other bar metrics do not trigger it. FPS is independently
+controllable and can always be left off without losing CPU, GPU, RAM, NET,
+LAN, or GPU temperature.
+
+## Status copy caveat (as built)
+
+- The Settings row's static hint shows `"FPS is enabled and available."`
+  whenever `performanceBar && performanceFps` is true, even before a provider
+  has run; if Games detection is off it additionally shows `"FPS for games
+  requires foreground game detection to be enabled."`. It is not derived from
+  actual PresentMon permission/availability.
+- Actual per-run status is rendered by the Performance Bar from `fpsStatus`
+  (`permissionRequired`, `notInstalled`, unavailable/no-frames/starting etc.);
+  FPS shows `—` until a real reading exists.
+- `fps_target(enabled, game_detection, fps, app)` requires Performance bar +
+  Games + FPS + a supported foreground game; creative-only apps never start
+  PresentMon and no other metric depends on FPS.
+
+## Verification status (honest boundary)
+
+Recorded verification includes pure/unit Rust tests for parsing, aggregation,
+lifecycle, permission and process-name filtering, plus CLI/PROGRESS runs:
+real Just Cause 3 capture, and an installed NSIS run using a temporary D3D11
+rendered stand-in (explicitly not counted as a real-game test). Last recorded
+suite counts are 213 frontend / 345 Rust tests (not re-run by this docs
+audit). **Not completed:** final interactive verification inside the running
+Float app (FPS bar observed end-to-end from the app UI), real-game FPS from
+the final installed bundle, permission-revocation test, and
+multi-monitor/mixed-DPI testing. Do not claim FPS is fully verified inside
+Float.
 
 ## What Float uses
 

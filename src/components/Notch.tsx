@@ -51,7 +51,11 @@ import { useTimer } from "../live/useTimer";
 import { useCalendarEvents, useCalendarReminder } from "../live/useCalendarEvents";
 import { useWindowTransition } from "../live/useWindowTransition";
 import { DEFAULT_PANEL_WIDTH, type Surface, type WindowTarget } from "../live/windowTransition";
-import { HOVER_LEAVE_GRACE_MS, pointerInside } from "../live/hoverIntent";
+import {
+  HOVER_LEAVE_GRACE_MS,
+  compactHoverActivity,
+  pointerInside,
+} from "../live/hoverIntent";
 import { CONTENT_EASE, contentTransition, surfaceTransition } from "../live/motion";
 import { CalendarView, type CalendarEditorState } from "./CalendarView";
 import { CaptureView } from "./CaptureView";
@@ -1014,8 +1018,9 @@ export function Notch() {
     if (event) pointerRef.current = { x: event.clientX, y: event.clientY };
     window.clearTimeout(leaveTimer.current);
     window.clearTimeout(hoverTimer.current);
-    if (settingsRef.current.topEdge && compact && !expanded && topActivity?.hover === "expand") {
-      changeTab(topActivity.expandTab ?? "home");
+    const hoverActivity = compactHoverActivity(topActivity, compact, expanded);
+    if (hoverActivity) {
+      changeTab(hoverActivity.expandTab ?? "home");
       setExpanded(true);
     }
   };

@@ -215,6 +215,7 @@ impl PresentMonFpsProvider {
     };
 
     let Some(presentmon_exe) = find_presentmon(resource_dir) else {
+      log::warn!("performance: PresentMon executable not found");
       provider.status = FpsStatus::NotInstalled;
       return provider;
     };
@@ -243,6 +244,7 @@ impl PresentMonFpsProvider {
     let mut child = match command.spawn() {
       Ok(child) => child,
       Err(error) => {
+        log::warn!("performance: failed to spawn PresentMon: {error}");
         provider.status = if error.kind() == std::io::ErrorKind::NotFound {
           FpsStatus::NotInstalled
         } else {
@@ -271,6 +273,7 @@ impl PresentMonFpsProvider {
 
     match (reader, stderr_reader) {
       (Ok(reader), Ok(stderr_reader)) => {
+        log::info!("performance: PresentMon started for target={}", provider.target);
         provider.reader = Some(reader);
         provider.stderr_reader = Some(stderr_reader);
         provider.child = Some(child);
@@ -298,6 +301,9 @@ impl PresentMonFpsProvider {
     }
 
     if self.permission_denied() {
+      if self.status != FpsStatus::PermissionRequired {
+        log::warn!("performance: PresentMon ETW session access denied (Performance Log Users or elevation required)");
+      }
       self.status = FpsStatus::PermissionRequired;
       return FpsReading { fps: None, status: self.status };
     }
@@ -306,7 +312,10 @@ impl PresentMonFpsProvider {
     }
 
     let child_exited = match self.child.as_mut().and_then(|child| child.try_wait().ok()) {
-      Some(Some(_)) => true,
+      Some(Some(status)) => {
+        log::warn!("performance: PresentMon exited unexpectedly with {status}");
+        true
+      }
       _ => false,
     };
     if child_exited {
@@ -316,15 +325,22 @@ impl PresentMonFpsProvider {
 
     match fps_from_ms_between_presents(&intervals_ms) {
       Some(fps) => {
+        if self.status != FpsStatus::Running {
+          log::info!("performance: FPS running ({:.1} fps, {} samples)", fps, intervals_ms.len());
+        }
         self.status = FpsStatus::Running;
         FpsReading { fps: Some(fps), status: FpsStatus::Running }
       }
       None => {
-        self.status = if self.started_at.elapsed() < std::time::Duration::from_secs(1) {
+        let next_status = if self.started_at.elapsed() < std::time::Duration::from_secs(1) {
           FpsStatus::Starting
         } else {
+          if self.status != FpsStatus::NoFrames {
+            log::info!("performance: FPS noFrames for target={}", self.target);
+          }
           FpsStatus::NoFrames
         };
+        self.status = next_status;
         FpsReading { fps: None, status: self.status }
       }
     }
@@ -361,6 +377,63 @@ impl PresentMonFpsProvider {
 impl Drop for PresentMonFpsProvider {
   fn drop(&mut self) {
     self.stop();
+  }
+}
+
+enum FpsBackend {
+  Service(super::fps_service::PresentMonServiceProvider),
+  Cli(PresentMonFpsProvider),
+}
+
+/// Hybrid FPS provider: prefers the official PresentMon Service API (which
+/// creates its ETW session at boot and works with EA AntiCheat) and falls back
+/// to the bundled PresentMon CLI when the service is not installed/running.
+pub struct HybridFpsProvider {
+  target: String,
+  backend: FpsBackend,
+}
+
+impl HybridFpsProvider {
+  pub fn start(exe_name: &str, pid: Option<u32>, resource_dir: Option<&Path>) -> Self {
+    let target = Path::new(exe_name)
+      .file_name()
+      .and_then(|name| name.to_str())
+      .unwrap_or(exe_name)
+      .trim()
+      .to_ascii_lowercase();
+
+    if let Some(pid) = pid {
+      if let Some(service) = super::fps_service::PresentMonServiceProvider::try_start(pid) {
+        return Self {
+          target,
+          backend: FpsBackend::Service(service),
+        };
+      }
+    }
+
+    log::info!("performance: PresentMon Service unavailable, falling back to bundled CLI");
+    Self {
+      target,
+      backend: FpsBackend::Cli(PresentMonFpsProvider::start(exe_name, resource_dir)),
+    }
+  }
+
+  pub fn target(&self) -> &str {
+    &self.target
+  }
+
+  pub fn sample(&mut self) -> FpsReading {
+    match &mut self.backend {
+      FpsBackend::Service(service) => service.sample(),
+      FpsBackend::Cli(cli) => cli.sample(),
+    }
+  }
+
+  pub fn stop(&mut self) {
+    match &mut self.backend {
+      FpsBackend::Service(service) => service.stop(),
+      FpsBackend::Cli(cli) => cli.stop(),
+    }
   }
 }
 
